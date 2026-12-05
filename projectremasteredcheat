@@ -24,7 +24,7 @@ local CONFIG = {
 	FastAutoClick = false,
 	FastClickDelay = 0.02, -- seconds between M1 hits when FastAutoClick is enabled
 	PatrolSpeed = 0.5,
-	FarmHeight = 10, -- studs above enemy
+	FarmHeight = 6, -- studs above enemy
 	BountyHeight = 4, -- studs above target player
 	QuestMode = "Auto",
 	ManualQuest = nil,
@@ -372,7 +372,7 @@ local function Attack(tool)
 	if not remote or not remote:IsA("RemoteEvent") then return end
 	local now = os.clock()
 	local cooldown = CONFIG.FastAutoClick and CONFIG.FastClickDelay or CONFIG.M1Cooldown
-	if now - lastM1 < cooldown then return end
+	if now - lastM1 < cooldown then return end 
 	lastM1 = now
 	remote:FireServer(combo)
 	combo = combo % 5 + 1
