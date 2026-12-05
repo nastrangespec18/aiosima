@@ -18,11 +18,15 @@ local CODES = {
 
 local CONFIG = {
 	Enabled = true,
+	WeaponMode = "Auto", -- "Auto" (Melee/Sword), "Melee", "Sword", "Custom"
 	ToolName = "Combat",
 	UpdateDelay = 0.1,
 	M1Cooldown = 0.1,
 	PatrolSpeed = 0.5,
-	FarmHeight = 6, -- studs above enemy
+	FarmHeight = 14, -- studs above enemy
+	FarmDistance = 6, -- horizontal studs away from enemy
+	ExpandHitbox = true, -- enlarge enemy HumanoidRootPart during Auto Farm
+	HitboxSize = 36, -- enemy hitbox size (studs)
 	BountyHeight = 4, -- studs above target player
 	QuestMode = "Auto",
 	ManualQuest = nil,
@@ -77,6 +81,28 @@ local SWORDS = {
 	{ "Triple Katana", 60000 }, { "Pipe", 100000 }, { "Dual-Headed Blade", 400000 },
 	{ "Soul Cane", 750000 }, { "Bisento", 1000000 },
 }
+
+local MELEE_NAMES = {
+	["Combat"] = true, ["Black Leg"] = true, ["Dark Step"] = true, ["Electro"] = true,
+	["Electric"] = true, ["Water Kung Fu"] = true, ["Fishman Karate"] = true,
+	["Dragon Breath"] = true, ["Dragon Claw"] = true, ["Superhuman"] = true,
+	["Death Step"] = true, ["Sharkman Karate"] = true, ["Electric Claw"] = true,
+	["Dragon Talon"] = true, ["Godhuman"] = true, ["Sanguine Art"] = true,
+}
+
+local SWORD_NAMES = {
+	["Saber"] = true, ["Pole"] = true, ["Pole (1st Form)"] = true, ["Pole (2nd Form)"] = true,
+	["Warden's Sword"] = true, ["Saw"] = true, ["Shark Saw"] = true, ["Trident"] = true,
+	["Gravity Cane"] = true, ["Jitte"] = true, ["Longsword"] = true, ["Twin Hooks"] = true,
+	["Rengoku"] = true, ["Buddy Sword"] = true, ["Canvander"] = true, ["Dark Blade"] = true,
+	["Yoru"] = true, ["Shisui"] = true, ["Saddi"] = true, ["Wando"] = true,
+	["True Triple Katana"] = true, ["Tushita"] = true, ["Yama"] = true,
+	["Cursed Dual Katana"] = true, ["Hallow Scythe"] = true, ["Spikey Trident"] = true,
+	["Koko"] = true, ["Midnight Blade"] = true, ["Fox Lamp"] = true,
+}
+for _, sword in ipairs(SWORDS) do
+	SWORD_NAMES[sword[1]] = true
+end
 
 local ABILITIES = { { "Geppo", 10000 }, { "Buso", 25000 }, { "FlashStep", 100000 } }
 local STAGE_EXP = { 0, 4000, 12000, 24000, 48000, 60000 } -- stages 0 to 5
@@ -345,24 +371,102 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= COMBAT =================
+-- ================= COMBAT & HITBOX =================
+local originalHitboxes = setmetatable({}, { __mode = "k" })
+
+local function ExpandEnemyHitbox(part)
+	if not part or not part.Parent then return end
+	if not originalHitboxes[part] then
+		originalHitboxes[part] = {
+			Size = part.Size,
+			Transparency = part.Transparency,
+			CanCollide = part.CanCollide,
+		}
+	end
+	local size = CONFIG.HitboxSize
+	local targetSize = Vector3.new(size, size, size)
+	if part.Size ~= targetSize then part.Size = targetSize end
+	if part.CanCollide then part.CanCollide = false end
+	if part.Transparency ~= 0.85 then part.Transparency = 0.85 end
+end
+
+local function RestoreHitboxes()
+	for part, orig in pairs(originalHitboxes) do
+		if part.Parent then
+			part.Size = orig.Size
+			part.Transparency = orig.Transparency
+			part.CanCollide = orig.CanCollide
+		end
+	end
+	table.clear(originalHitboxes)
+end
+
+local function ClassifyWeapon(tool)
+	local remote = tool:FindFirstChild("Remote")
+	if not remote or not remote:IsA("RemoteEvent") then return nil end
+
+	local tip = string.lower(tostring(tool.ToolTip or ""))
+	if tip == "devil fruit" or tip == "gun" or tip == "blox fruit" then return nil end
+
+	if tip == "melee" or string.find(tip, "fighting", 1, true) or MELEE_NAMES[tool.Name] then
+		return "Melee"
+	end
+	if tip == "sword" or string.find(tip, "sword", 1, true) or SWORD_NAMES[tool.Name] then
+		return "Sword"
+	end
+	return "Other"
+end
+
 local function EquipTool()
 	local _, char, hum = GetRoot()
 	local backpack = LocalPlayer:FindFirstChild("Backpack")
 	if not char or not backpack then return nil end
-	local wanted = string.lower(CONFIG.ToolName)
-	local found = nil
-	ForEachTool(function(tool, container)
-		if string.find(string.lower(tool.Name), wanted, 1, true) then
-			if container == backpack then hum:EquipTool(tool) end
-			found = tool
-			return false
+
+	local mode = CONFIG.WeaponMode
+	local chosen, chosenContainer, fallback, fallbackContainer = nil, nil, nil, nil
+
+	if mode == "Custom" then
+		local wanted = string.lower(CONFIG.ToolName)
+		ForEachTool(function(tool, container)
+			if string.find(string.lower(tool.Name), wanted, 1, true) then
+				chosen, chosenContainer = tool, container
+				return false
+			end
+		end)
+	else
+		ForEachTool(function(tool, container)
+			local kind = ClassifyWeapon(tool)
+			if not kind then return end
+			if mode == "Melee" and kind == "Melee" then
+				chosen, chosenContainer = tool, container
+				return false
+			elseif mode == "Sword" and kind == "Sword" then
+				chosen, chosenContainer = tool, container
+				return false
+			elseif mode == "Auto" then
+				if kind == "Melee" or kind == "Sword" then
+					chosen, chosenContainer = tool, container
+					return false
+				elseif not fallback then
+					fallback, fallbackContainer = tool, container
+				end
+			end
+		end)
+		if not chosen and fallback then
+			chosen, chosenContainer = fallback, fallbackContainer
 		end
-	end)
-	if not found then
-		NotifyEvery("notool", 15, "info", "Tool '" .. CONFIG.ToolName .. "' not found", 3)
 	end
-	return found
+
+	if chosen then
+		if chosenContainer == backpack then hum:EquipTool(chosen) end
+		return chosen
+	end
+
+	local msg = mode == "Custom"
+		and ("Tool '" .. CONFIG.ToolName .. "' not found")
+		or ("No " .. mode .. " weapon found")
+	NotifyEvery("notool", 15, "info", msg, 3)
+	return nil
 end
 
 local function Attack(tool)
@@ -383,11 +487,16 @@ local function FindEnemy(name, root)
 	for _, enemy in ipairs(enemies:GetChildren()) do
 		local hum = enemy:FindFirstChildOfClass("Humanoid")
 		local part = enemy:FindFirstChild("HumanoidRootPart")
-		if hum and part and hum.Health > 0 and string.find(enemy.Name, name, 1, true) then
-			local rank = enemy.Name == name and 1 or 2
-			local dist = (rootPos - part.Position).Magnitude
-			if rank < bestRank or (rank == bestRank and dist < bestDist) then
-				best, bestRank, bestDist = enemy, rank, dist
+		if hum and part and hum.Health > 0 then
+			if CONFIG.ExpandHitbox and CONFIG.Enabled then
+				ExpandEnemyHitbox(part)
+			end
+			if string.find(enemy.Name, name, 1, true) then
+				local rank = enemy.Name == name and 1 or 2
+				local dist = (rootPos - part.Position).Magnitude
+				if rank < bestRank or (rank == bestRank and dist < bestDist) then
+					best, bestRank, bestDist = enemy, rank, dist
+				end
 			end
 		end
 	end
@@ -446,8 +555,17 @@ local function Farm(root)
 	end
 	StopPatrol()
 	local targetRoot = target.HumanoidRootPart
-	local above = targetRoot.Position + Vector3.new(0, CONFIG.FarmHeight, 0)
-	root.CFrame = CFrame.lookAt(above, targetRoot.Position)
+	local targetPos = targetRoot.Position
+	if CONFIG.ExpandHitbox then
+		ExpandEnemyHitbox(targetRoot)
+	end
+
+	-- Keep a stable horizontal and vertical offset from the enemy so mobs can't easily hit back
+	local horiz = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
+	local horizDir = horiz.Magnitude > 0.1 and horiz.Unit or Vector3.new(0, 0, 1)
+	local farmPos = targetPos + horizDir * CONFIG.FarmDistance + Vector3.new(0, CONFIG.FarmHeight, 0)
+
+	root.CFrame = CFrame.lookAt(farmPos, targetPos)
 	root.AssemblyLinearVelocity = Vector3.zero
 	Attack(tool)
 end
@@ -1540,6 +1658,7 @@ ScreenGui.Destroying:Connect(function()
 	SetShiftLock(false)
 	StopPatrol()
 	ClearFruit()
+	RestoreHitboxes()
 	if fakeGui then fakeGui:Destroy() end
 	for _, conn in ipairs(connections) do
 		if conn.Connected then conn:Disconnect() end
@@ -1672,7 +1791,82 @@ local Status = Row("TextLabel", 100, { Text = "", Font = Enum.Font.Gotham })
 Page("Auto Farm")
 ConfigToggle("Farm", "Enabled", function(on)
 	ResetQuest()
-	if not on then StopPatrol() end
+	if not on then
+		StopPatrol()
+		RestoreHitboxes()
+	end
+end)
+
+local WEAPON_MODES = { "Auto", "Melee", "Sword", "Custom" }
+local WeaponButton = Row("TextButton", 30, { Text = "Weapon: AUTO (Melee / Sword)", BackgroundColor3 = BLUE })
+local ToolBox = Row("TextBox", 30, {
+	Text = CONFIG.ToolName, PlaceholderText = "Custom Tool Name (e.g. Combat)",
+	ClearTextOnFocus = false, Visible = CONFIG.WeaponMode == "Custom",
+})
+
+WeaponButton.Activated:Connect(function()
+	local idx = table.find(WEAPON_MODES, CONFIG.WeaponMode) or 1
+	local nextMode = WEAPON_MODES[idx % #WEAPON_MODES + 1]
+	CONFIG.WeaponMode = nextMode
+	ToolBox.Visible = nextMode == "Custom"
+	if nextMode == "Auto" then
+		WeaponButton.Text = "Weapon: AUTO (Melee / Sword)"
+		WeaponButton.BackgroundColor3 = BLUE
+	elseif nextMode == "Custom" then
+		WeaponButton.Text = "Weapon: CUSTOM (enter below)"
+		WeaponButton.BackgroundColor3 = ORANGE
+	else
+		WeaponButton.Text = "Weapon: " .. string.upper(nextMode) .. " ONLY"
+		WeaponButton.BackgroundColor3 = GREEN
+	end
+	Notify("farm", "Weapon mode: " .. nextMode, 3)
+end)
+
+ToolBox.FocusLost:Connect(function()
+	if ToolBox.Text ~= "" then
+		CONFIG.ToolName = ToolBox.Text
+		Notify("farm", "Custom tool set: " .. ToolBox.Text, 3)
+	end
+end)
+
+ConfigToggle("Expand Mob Hitbox", "ExpandHitbox", function(on)
+	if not on then RestoreHitboxes() end
+end)
+
+local HitboxBox = Row("TextBox", 30, { Text = tostring(CONFIG.HitboxSize), PlaceholderText = "Hitbox Size (studs, e.g. 36)", ClearTextOnFocus = false })
+HitboxBox.FocusLost:Connect(function()
+	local n = tonumber(HitboxBox.Text)
+	if n and n >= 5 and n <= 150 then
+		CONFIG.HitboxSize = math.floor(n)
+		Notify("farm", "Mob hitbox size: " .. CONFIG.HitboxSize .. " studs", 3)
+	else
+		Notify("info", "Use a value between 5 and 150", 3)
+	end
+	HitboxBox.Text = tostring(CONFIG.HitboxSize)
+end)
+
+local FarmHeightBox = Row("TextBox", 30, { Text = tostring(CONFIG.FarmHeight), PlaceholderText = "Farm Height (studs above mob)", ClearTextOnFocus = false })
+FarmHeightBox.FocusLost:Connect(function()
+	local n = tonumber(FarmHeightBox.Text)
+	if n and n >= 0 and n <= 60 then
+		CONFIG.FarmHeight = n
+		Notify("farm", "Farm height: " .. n .. " studs", 3)
+	else
+		Notify("info", "Use a value between 0 and 60", 3)
+	end
+	FarmHeightBox.Text = tostring(CONFIG.FarmHeight)
+end)
+
+local FarmDistBox = Row("TextBox", 30, { Text = tostring(CONFIG.FarmDistance), PlaceholderText = "Farm Distance (horizontal studs)", ClearTextOnFocus = false })
+FarmDistBox.FocusLost:Connect(function()
+	local n = tonumber(FarmDistBox.Text)
+	if n and n >= 0 and n <= 60 then
+		CONFIG.FarmDistance = n
+		Notify("farm", "Farm distance: " .. n .. " studs", 3)
+	else
+		Notify("info", "Use a value between 0 and 60", 3)
+	end
+	FarmDistBox.Text = tostring(CONFIG.FarmDistance)
 end)
 
 local ModeButton = Row("TextButton", 30, { Text = "Mode: AUTO (best quest)", BackgroundColor3 = BLUE })
@@ -1723,14 +1917,6 @@ ModeButton.Activated:Connect(function()
 	if manual then RefreshQuestList() end
 	ResetQuest()
 	Notify("farm", manual and "Manual mode: choose a quest" or "Auto mode (best quest)", 3)
-end)
-
-local ToolBox = Row("TextBox", 30, { Text = CONFIG.ToolName, PlaceholderText = "Tool Name (e.g. Combat)", ClearTextOnFocus = false })
-ToolBox.FocusLost:Connect(function()
-	if ToolBox.Text ~= "" then
-		CONFIG.ToolName = ToolBox.Text
-		Notify("farm", "Tool set: " .. ToolBox.Text, 3)
-	end
 end)
 
 Page("Chests")
