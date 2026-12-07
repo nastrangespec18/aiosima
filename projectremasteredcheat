@@ -15,6 +15,7 @@ end)
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local QuestsData = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Quests"))
 
 local FIRST_SEA_PLACE_ID = 75616037906915
 local MAX_LEVEL_FIRST_SEA = 675
@@ -26,36 +27,40 @@ local STATS = {
 	{ Key = "Defense", Label = "Defense" },
 	{ Key = "Sword", Label = "Sword" },
 	{ Key = "Gun", Label = "Gun" },
-	{ Key = "Blox Fruit", Label = "Devil Fruit" },
+	{ Key = "Blox Fruit", Label = "Fruit" },
 }
 
 local DEFAULT_CONFIG = {
-	Enabled = true,
+	-- Autofarm
+	AutoFarm = false,
+	AutoBoss = false,
+	TakeBossQuest = true,
+	SelectedBoss = nil,
 	KillAura = false,
-	KillAuraRange = 1500,
-	AutoMelee = true,
-	AutoSword = false,
-	ToolName = "Combat",
-	ExpandHitbox = true,
-	HitboxSize = 20,
-	FarmPosition = "Above",
-	UpdateDelay = 0.05,
-	M1Cooldown = 0.05,
-	PatrolSpeed = 0.5,
-	FarmHeight = 3.5, -- close enough to stay inside server hit range
+	KillAuraRange = 600,
+	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
-	IgnoreBossQuests = false,
+	-- Weapon
+	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
+	SelectedWeapon = "Combat",
+	UpdateDelay = 0.05,
+	M1Cooldown = 0.1,
+	PatrolSpeed = 0.5,
+	-- Stat
+	AutoStats = false,
+	Stats = { Melee = true, Defense = false, Sword = false, Gun = false, ["Blox Fruit"] = false },
+	-- Farm Other
 	AutoBusoFarm = false,
 	BusoSpamDelay = 0.25,
 	AutoKenFarm = false,
 	KenFallbackAny = false,
-	AutoStats = false,
-	Stats = { Melee = true, Defense = false, Sword = false, Gun = false, ["Blox Fruit"] = false },
 	AutoChest = false,
-	ChestDelay = 0.5,
+	ChestDelay = 0.45,
 	ChestIgnoreTime = 30,
-	AutoSpin = false,
+	-- Setting
+	AutoBuso = false,
+	AutoKen = false,
 	AntiAFK = true,
 	Notifications = true,
 }
@@ -87,6 +92,8 @@ local function LoadConfig()
 			end
 		elseif k == "ManualQuest" and type(v) == "table" then
 			CONFIG.ManualQuest = v
+		elseif (k == "SelectedBoss" or k == "SelectedWeapon") and type(v) == "string" then
+			CONFIG[k] = v
 		elseif DEFAULT_CONFIG[k] ~= nil and type(v) == type(DEFAULT_CONFIG[k]) then
 			CONFIG[k] = v
 		end
@@ -99,13 +106,9 @@ local function SaveConfig()
 		return false, "Executor does not support writefile"
 	end
 	local okJson, encoded = pcall(HttpService.JSONEncode, HttpService, CONFIG)
-	if not okJson then
-		return false, "Failed to encode settings"
-	end
+	if not okJson then return false, "Failed to encode settings" end
 	local okWrite, err = pcall(writefile, CONFIG_FILE, encoded)
-	if not okWrite then
-		return false, tostring(err)
-	end
+	if not okWrite then return false, tostring(err) end
 	return true
 end
 
@@ -134,27 +137,27 @@ local NON_MELEE_TOOLTIPS = {
 }
 
 local SWORD_SET = {}
-for _, swordName in ipairs(SWORD_NAMES) do
-	SWORD_SET[string.lower(swordName)] = true
+for _, name in ipairs(SWORD_NAMES) do
+	SWORD_SET[string.lower(name)] = true
 end
 
 local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "BusoArm", "HakiAura" }
 
+-- ================= STATE =================
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate, combo = 0, 0, 0, 1
 local patrolAngle, patrolTween = 0, nil
-local nextSpin, spinBusy, spinStatus = 0, false, "off"
-local lastStats, lastKen, kenPausedUntil, lastBusoSpam = 0, 0, 0, 0
+local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
-	fruit = { "FRUIT", Color3.fromRGB(244, 63, 94) },
 	quest = { "QUEST", Color3.fromRGB(56, 189, 248) },
 	complete = { "COMPLETE", Color3.fromRGB(250, 204, 21) },
 	level = { "LEVEL UP", Color3.fromRGB(52, 211, 153) },
 	farm = { "FARM", Color3.fromRGB(74, 222, 128) },
+	boss = { "BOSS", Color3.fromRGB(244, 63, 94) },
 	haki = { "HAKI", Color3.fromRGB(129, 140, 248) },
 	ken = { "KEN", Color3.fromRGB(45, 212, 191) },
 	stats = { "STATS", Color3.fromRGB(244, 114, 182) },
@@ -190,7 +193,7 @@ local notifyOrder = 0
 local function Notify(kind, message, duration)
 	if not CONFIG.Notifications then return end
 	local style = STYLES[kind] or STYLES.info
-	duration = duration or 4
+	duration = duration or 3.5
 	notifyOrder += 1
 
 	local slot = Instance.new("Frame")
@@ -266,8 +269,7 @@ local function NotifyEvery(key, cooldown, kind, message, duration)
 	Notify(kind, message, duration)
 end
 
-local QuestsData = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Quests"))
-
+-- ================= HELPERS =================
 local function Fmt(n)
 	return (tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
 end
@@ -275,6 +277,13 @@ end
 local function GetValue(name, default)
 	local v = LocalPlayer:FindFirstChild(name)
 	return v and v.Value or default
+end
+
+local function GetBeli()
+	local data = LocalPlayer:FindFirstChild("Data")
+	local second = data and data:FindFirstChild("SecondData")
+	local beli = second and second:FindFirstChild("Beli")
+	return beli and beli.Value or 0
 end
 
 local function GetRoot()
@@ -297,7 +306,7 @@ local function GetTools()
 	return tools
 end
 
--- ================= QUESTS =================
+-- ================= QUESTS & BOSS DATA =================
 local function GetQuestList()
 	local list = {}
 	local maxLevel = game.PlaceId == FIRST_SEA_PLACE_ID and MAX_LEVEL_FIRST_SEA or math.huge
@@ -321,6 +330,16 @@ local function GetQuestList()
 	return list
 end
 
+local function GetBossList()
+	local bosses = {}
+	for _, q in ipairs(GetQuestList()) do
+		if q.IsBoss then
+			table.insert(bosses, q)
+		end
+	end
+	return bosses
+end
+
 local function GetBestQuest()
 	local level, best = GetValue("Level", 1), nil
 	for _, q in ipairs(GetQuestList()) do
@@ -342,7 +361,7 @@ task.spawn(function()
 			if action == "Start" and data then
 				Notify("quest", ("%s: defeat %s x%s"):format(tostring(data.Name), tostring(data.Mob), tostring(data.Need)))
 			elseif action == "Complete" then
-				Notify("complete", "Reward received!", 5)
+				Notify("complete", "Reward received!", 4)
 			elseif action == "Abandon" then
 				Notify("quest", "Quest abandoned", 3)
 			end
@@ -358,7 +377,7 @@ local function StartQuest(quest)
 	if key ~= currentQuestKey then
 		currentQuestKey = key
 		currentQuestName, currentEnemyName = quest.Group, quest.Enemy
-		Notify("farm", ("Farming %s (Lv %d)"):format(quest.Enemy, quest.LevelReq), 3)
+		Notify("farm", ("Target: %s (Lv %d)"):format(quest.Enemy, quest.LevelReq), 3)
 	end
 	if startedQuestKey == key or os.clock() - lastQuestTry < 2 then return end
 	lastQuestTry = os.clock()
@@ -374,9 +393,8 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= COMBAT, HITBOX & KILL AURA =================
+-- ================= WEAPON SELECTION =================
 local skillConfigCache = setmetatable({}, { __mode = "k" })
-local originalHitboxes = setmetatable({}, { __mode = "k" })
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
 
@@ -389,40 +407,6 @@ local function GetToolSkillConfig(tool)
 	if not ok or type(config) ~= "table" then return nil end
 	skillConfigCache[tool] = config
 	return config
-end
-
-local function ApplyHitbox(enemy)
-	local part = enemy and enemy:FindFirstChild("HumanoidRootPart")
-	if not part or not part:IsA("BasePart") then return end
-	if not originalHitboxes[part] then
-		originalHitboxes[part] = {
-			Size = part.Size,
-			Transparency = part.Transparency,
-			CanCollide = part.CanCollide,
-			Massless = part.Massless,
-		}
-	end
-	local s = CONFIG.HitboxSize
-	if part.Size.X ~= s or part.Size.Y ~= s or part.Size.Z ~= s then
-		part.Size = Vector3.new(s, s, s)
-	end
-	part.CanCollide = false
-	part.Massless = true
-	part.CanTouch = true
-	part.CanQuery = true
-	part.Transparency = 0.75
-end
-
-local function RestoreHitboxes()
-	for part, orig in pairs(originalHitboxes) do
-		if part.Parent then
-			part.Size = orig.Size
-			part.Transparency = orig.Transparency
-			part.CanCollide = orig.CanCollide
-			part.Massless = orig.Massless
-		end
-	end
-	table.clear(originalHitboxes)
 end
 
 local function GetWeaponAttrType(tool)
@@ -438,8 +422,7 @@ end
 
 local function IsSwordTool(tool)
 	local tip = string.lower(tool.ToolTip or "")
-	if tip == "sword" then return true end
-	if GetWeaponAttrType(tool) == "sword" then return true end
+	if tip == "sword" or GetWeaponAttrType(tool) == "sword" then return true end
 	return SWORD_SET[string.lower(tool.Name)] == true
 end
 
@@ -487,7 +470,13 @@ local function EquipTool()
 	local backpack = LocalPlayer:FindFirstChild("Backpack")
 	if not char or not backpack then return nil end
 
-	if CONFIG.AutoSword then
+	if CONFIG.WeaponMode == "AutoMelee" then
+		local melee = FindMeleeTool()
+		if melee then
+			if melee.Parent == backpack then hum:EquipTool(melee) end
+			return melee
+		end
+	elseif CONFIG.WeaponMode == "AutoSword" then
 		local sword = FindSwordTool()
 		if sword then
 			if sword.Parent == backpack then hum:EquipTool(sword) end
@@ -495,15 +484,7 @@ local function EquipTool()
 		end
 	end
 
-	if CONFIG.AutoMelee then
-		local melee = FindMeleeTool()
-		if melee then
-			if melee.Parent == backpack then hum:EquipTool(melee) end
-			return melee
-		end
-	end
-
-	local wanted = string.lower(CONFIG.ToolName)
+	local wanted = string.lower(CONFIG.SelectedWeapon or "Combat")
 	for _, container in ipairs({ char, backpack }) do
 		for _, tool in ipairs(container:GetChildren()) do
 			if tool:IsA("Tool") and string.find(string.lower(tool.Name), wanted, 1, true) then
@@ -513,9 +494,7 @@ local function EquipTool()
 		end
 	end
 
-	local missingMsg = CONFIG.AutoSword and "No sword tool found"
-		or (CONFIG.AutoMelee and "No melee tool found" or ("Tool '" .. CONFIG.ToolName .. "' not found"))
-	NotifyEvery("notool", 15, "info", missingMsg, 3)
+	NotifyEvery("notool", 15, "info", "Weapon not found (" .. tostring(CONFIG.WeaponMode) .. ")", 3)
 	return nil
 end
 
@@ -538,7 +517,8 @@ local function FindAttackRemote(tool)
 end
 
 local function Attack(tool)
-	if not tool then return end
+	local char = LocalPlayer.Character
+	if not tool or not char or tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
@@ -557,6 +537,7 @@ local function Attack(tool)
 	combo = combo % 4 + 1
 end
 
+-- ================= ENEMY FINDING & COMBAT =================
 local function IsAliveEnemy(enemy, now)
 	if (enemyIgnore[enemy] or 0) > now then return false end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
@@ -610,14 +591,32 @@ local function Patrol(root, enemyName)
 	NotifyEvery("patrol", 20, "farm", "Searching for " .. enemyName .. "...", 3)
 	local center = GetSpawnPosition(enemyName) or root.Position
 	patrolAngle = (patrolAngle + 1.5) % (math.pi * 2)
-	local offset = Vector3.new(math.cos(patrolAngle) * 15, 5, math.sin(patrolAngle) * 15)
+	local offset = Vector3.new(math.cos(patrolAngle) * 15, 8, math.sin(patrolAngle) * 15)
 	patrolTween = TweenService:Create(root, TweenInfo.new(CONFIG.PatrolSpeed, Enum.EasingStyle.Linear), { CFrame = CFrame.new(center + offset) })
 	patrolTween:Play()
+end
+
+local function GetBehindEnemyCFrame(targetRoot, hitPart, distance, heightOffset)
+	local flatLook = Vector3.new(targetRoot.CFrame.LookVector.X, 0, targetRoot.CFrame.LookVector.Z)
+	if flatLook.Magnitude < 1e-4 then
+		flatLook = Vector3.new(0, 0, -1)
+	else
+		flatLook = flatLook.Unit
+	end
+
+	local behindPos = Vector3.new(
+		hitPart.Position.X - flatLook.X * distance,
+		hitPart.Position.Y + heightOffset,
+		hitPart.Position.Z - flatLook.Z * distance
+	)
+
+	return CFrame.lookAt(behindPos, hitPart.Position)
 end
 
 local function EngageTarget(root, target, tool)
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local now = os.clock()
+
 	if target ~= lastTarget then
 		lastTarget = target
 		lastTargetHp = targetHum and targetHum.Health or 0
@@ -626,8 +625,8 @@ local function EngageTarget(root, target, tool)
 		if targetHum.Health < lastTargetHp then
 			lastTargetHp = targetHum.Health
 			lastTargetDmgTime = now
-		elseif now - lastTargetDmgTime >= 5 then
-			enemyIgnore[target] = now + 15
+		elseif (now - lastTargetDmgTime) >= 5 then
+			enemyIgnore[target] = now + 10
 			lastTarget = nil
 			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
 			return
@@ -636,38 +635,22 @@ local function EngageTarget(root, target, tool)
 
 	local targetRoot = target.HumanoidRootPart
 	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
-	local noDmgElapsed = now - lastTargetDmgTime
-	local useBehind = CONFIG.FarmPosition == "Behind" or (noDmgElapsed >= 1.2)
+	local aimCFrame = GetBehindEnemyCFrame(targetRoot, hitPart, 3.2, 0.5)
 
-	if useBehind then
-		local dist = noDmgElapsed >= 1.2 and 2.8 or 3.2
-		local behind = hitPart.Position - targetRoot.CFrame.LookVector * dist + Vector3.new(0, 0.3, 0)
-		root.CFrame = CFrame.lookAt(behind, hitPart.Position)
-	else
-		local above = targetRoot.Position + Vector3.new(0, CONFIG.FarmHeight, 0.8)
-		root.CFrame = CFrame.lookAt(above, targetRoot.Position)
-	end
+	root.CFrame = aimCFrame
 	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	-- Đảm bảo nhân vật luôn quay mặt về phía quái ngay tại thời điểm tung đòn
+	root.CFrame = CFrame.lookAt(root.Position, hitPart.Position)
 	Attack(tool)
 end
 
-local function Farm(root)
+local function FarmLevel(root)
 	local quest = CONFIG.QuestMode == "Manual" and CONFIG.ManualQuest or GetBestQuest()
 	if not quest then return end
 	StartQuest(quest)
 	local tool = EquipTool()
-
-	if CONFIG.ExpandHitbox then
-		local enemies = workspace:FindFirstChild("Enemies")
-		if enemies then
-			for _, enemy in ipairs(enemies:GetChildren()) do
-				local hum = enemy:FindFirstChildOfClass("Humanoid")
-				if hum and hum.Health > 0 and string.find(enemy.Name, quest.Enemy, 1, true) then
-					ApplyHitbox(enemy)
-				end
-			end
-		end
-	end
 
 	local target = FindEnemy(quest.Enemy, root)
 	if not target then
@@ -677,6 +660,45 @@ local function Farm(root)
 	end
 	StopPatrol()
 	EngageTarget(root, target, tool)
+end
+
+local function FarmBoss(root)
+	if not CONFIG.SelectedBoss then
+		NotifyEvery("noboss_sel", 15, "boss", "Select a boss in Autofarm -> Boss Farm", 3)
+		return
+	end
+
+	local bossQuest = nil
+	for _, q in ipairs(GetBossList()) do
+		if q.Enemy == CONFIG.SelectedBoss then
+			bossQuest = q
+			break
+		end
+	end
+
+	if bossQuest and CONFIG.TakeBossQuest and GetValue("Level", 1) >= bossQuest.LevelReq then
+		StartQuest(bossQuest)
+	else
+		currentEnemyName = CONFIG.SelectedBoss
+	end
+
+	local target = FindEnemy(CONFIG.SelectedBoss, root)
+	if not target then
+		lastTarget = nil
+		local spawnPos = GetSpawnPosition(CONFIG.SelectedBoss)
+		if spawnPos then
+			StopPatrol()
+			root.CFrame = CFrame.new(spawnPos + Vector3.new(0, 25, 0))
+			root.AssemblyLinearVelocity = Vector3.zero
+		else
+			Patrol(root, CONFIG.SelectedBoss)
+		end
+		NotifyEvery("waitboss", 15, "boss", "Waiting for boss: " .. CONFIG.SelectedBoss, 3)
+		return
+	end
+
+	StopPatrol()
+	EngageTarget(root, target, EquipTool())
 end
 
 local function KillAura(root)
@@ -690,7 +712,6 @@ local function KillAura(root)
 		if IsAliveEnemy(enemy, now) then
 			local part = enemy.HumanoidRootPart
 			if (part.Position - killAuraOrigin).Magnitude <= CONFIG.KillAuraRange then
-				if CONFIG.ExpandHitbox then ApplyHitbox(enemy) end
 				local dist = (root.Position - part.Position).Magnitude
 				if dist < bestDist then
 					best, bestDist = enemy, dist
@@ -701,16 +722,50 @@ local function KillAura(root)
 
 	if not best then
 		lastTarget = nil
-		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for island mobs to respawn", 3)
+		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for nearby mobs", 3)
 		return
 	end
 
 	StopPatrol()
+	currentEnemyName = best.Name
 	EngageTarget(root, best, EquipTool())
 end
 
--- ================= HAKI FARM (ENHANCEMENT J-SPAM & KEN) =================
-local function SpamEnhancementHaki()
+-- ================= STAT =================
+local function AutoStats()
+	if os.clock() - lastStats < 2 then return end
+	lastStats = os.clock()
+	local points = GetValue("AvailablePoints", 0)
+	if points <= 0 then return end
+
+	local level = GetValue("Level", 1)
+	local maxStat = math.max(750, level)
+	local selected = {}
+	for _, stat in ipairs(STATS) do
+		if CONFIG.Stats[stat.Key] and GetValue(stat.Key, 1) < maxStat then
+			table.insert(selected, stat)
+		end
+	end
+	if #selected == 0 then
+		NotifyEvery("nostat", 30, "stats", "No stat selected (or already maxed)", 3)
+		return
+	end
+
+	local remote = Remotes:FindFirstChild("RequestAddStat")
+	if not remote then return end
+	local share = math.floor(points / #selected)
+	local extra = points % #selected
+	for i, stat in ipairs(selected) do
+		local amount = share + (i <= extra and 1 or 0)
+		if amount > 0 then
+			remote:FireServer(stat.Key, amount)
+			Notify("stats", ("+%d points into %s"):format(amount, stat.Label), 2.5)
+		end
+	end
+end
+
+-- ================= FARM OTHER (ENCHANTMENT, OBSERVATION, CHEST) =================
+local function SpamEnchantmentKey()
 	if os.clock() - lastBusoSpam < CONFIG.BusoSpamDelay then return end
 	lastBusoSpam = os.clock()
 
@@ -728,19 +783,31 @@ local function SpamEnhancementHaki()
 	if remote then remote:FireServer() end
 end
 
+local function EnsureBuso()
+	if os.clock() - lastBuso < 1.5 then return end
+	local has = LocalPlayer:FindFirstChild("HasBuso")
+	if not (has and has.Value) then return end
+	local buso = LocalPlayer:FindFirstChild("Buso")
+	if buso and buso.Value then return end
+	if not GetRoot() then return end
+	lastBuso = os.clock()
+	local remote = Remotes:FindFirstChild("EquipBuso")
+	if remote then remote:FireServer() end
+end
+
 task.spawn(function()
 	local remote = Remotes:WaitForChild("DisableKen", 10)
 	if remote then
 		remote.OnClientEvent:Connect(function(seconds)
 			seconds = tonumber(seconds) or 5
 			kenPausedUntil = os.clock() + seconds + 0.5
-			if seconds > 0 then Notify("ken", ("Ken broken! Recovering (%ds)"):format(math.ceil(seconds)), 3) end
+			if seconds > 0 then Notify("ken", ("Ken depleted! Waiting %ds"):format(math.ceil(seconds)), 3) end
 		end)
 	end
 end)
 
 local function EnsureKen()
-	if os.clock() < kenPausedUntil or os.clock() - lastKen < 1.5 then return end
+	if os.clock() < kenPausedUntil or os.clock() - lastKen < 1.2 then return end
 	if LocalPlayer:GetAttribute("KenUnlocked") ~= true then return end
 	if LocalPlayer:GetAttribute("KenActive") == true then return end
 	if LocalPlayer:GetAttribute("KenRaidDisabled") == true then
@@ -805,7 +872,7 @@ end
 
 local function AutoKenFarm(root)
 	if LocalPlayer:GetAttribute("KenUnlocked") ~= true then
-		NotifyEvery("kenlock", 30, "ken", "Ken (Observation) is not unlocked yet", 3)
+		NotifyEvery("kenlock", 30, "ken", "Observation (Ken) is not unlocked yet", 3)
 		return false
 	end
 
@@ -819,18 +886,23 @@ local function AutoKenFarm(root)
 
 	StopPatrol()
 	local targetRoot = target.HumanoidRootPart
-	if os.clock() < kenPausedUntil or LocalPlayer:GetAttribute("KenActive") ~= true then
-		local safePos = targetRoot.Position + Vector3.new(0, 25, 1.5)
-		root.CFrame = CFrame.lookAt(safePos, targetRoot.Position)
+	local maxDodges = GetValue("InstinctMaxDodges", 0)
+	local dodges = GetValue("InstinctDodges", 0)
+	local outOfDodges = maxDodges > 0 and dodges <= 0
+	local kenReady = LocalPlayer:GetAttribute("KenActive") == true and os.clock() >= kenPausedUntil and not outOfDodges
+
+	if not kenReady then
+		local waitPos = targetRoot.Position + Vector3.new(0, 45, 0.8)
+		root.CFrame = CFrame.lookAt(waitPos, targetRoot.Position)
 	else
-		local frontPos = targetRoot.Position + targetRoot.CFrame.LookVector * 3.5 + Vector3.new(0, 0.5, 0)
+		local frontPos = targetRoot.Position + targetRoot.CFrame.LookVector * 3.2 + Vector3.new(0, 0.5, 0)
 		root.CFrame = CFrame.lookAt(frontPos, targetRoot.Position)
 	end
 	root.AssemblyLinearVelocity = Vector3.zero
 	return true
 end
 
--- ================= AUTO CHEST (Workspace.Chests) =================
+-- Chest Farm
 local chestTarget, chestArrived, chestCount = nil, 0, 0
 local chestVisited = setmetatable({}, { __mode = "k" })
 
@@ -855,83 +927,17 @@ local function AutoChest(root)
 	if not chestTarget then
 		chestTarget = FindChest(root)
 		if not chestTarget then
-			NotifyEvery("nochest", 30, "chest", "No chests available. Returning to farm", 3)
+			NotifyEvery("nochest", 30, "chest", "No chests available right now", 3)
 			return false
 		end
 		chestArrived = os.clock()
 		chestCount += 1
-		NotifyEvery("chest", 4, "chest", "Chests visited: " .. chestCount, 2)
+		NotifyEvery("chest", 4, "chest", "Chests collected: " .. chestCount, 2)
 	end
 	StopPatrol()
 	root.CFrame = chestTarget.CFrame + Vector3.new(0, 1, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 	return true
-end
-
--- ================= AUTO STATS =================
-local function AutoStats()
-	if os.clock() - lastStats < 2 then return end
-	lastStats = os.clock()
-	local points = GetValue("AvailablePoints", 0)
-	if points <= 0 then return end
-
-	local level = GetValue("Level", 1)
-	local maxStat = math.max(750, level)
-	local selected = {}
-	for _, stat in ipairs(STATS) do
-		if CONFIG.Stats[stat.Key] and GetValue(stat.Key, 1) < maxStat then
-			table.insert(selected, stat)
-		end
-	end
-	if #selected == 0 then
-		NotifyEvery("nostat", 30, "stats", "No stat selected (or already maxed)", 3)
-		return
-	end
-
-	local remote = Remotes:FindFirstChild("RequestAddStat")
-	if not remote then return end
-	local share = math.floor(points / #selected)
-	local extra = points % #selected
-	for i, stat in ipairs(selected) do
-		local amount = share + (i <= extra and 1 or 0)
-		if amount > 0 then
-			remote:FireServer(stat.Key, amount)
-			Notify("stats", ("+%d points into %s"):format(amount, stat.Label), 3)
-		end
-	end
-end
-
--- ================= AUTO SPIN FRUIT =================
-local function AutoSpin()
-	if spinBusy or os.clock() < nextSpin then return end
-	local remote = Remotes:FindFirstChild("BFRandom")
-	if not remote then return end
-	spinBusy = true
-	task.spawn(function()
-		local wait = 10
-		local ok, info = pcall(remote.InvokeServer, remote, "Info")
-		if ok and type(info) == "table" and info.Status == "Success" then
-			if info.Cooldown > 0 then
-				spinStatus = "wait " .. info.Time
-				wait = math.min(info.Cooldown, 30)
-			elseif CONFIG.AutoSpin then
-				local bought, result = pcall(remote.InvokeServer, remote, "Buy")
-				local status = bought and type(result) == "table" and result.Status
-				if status == "Success" then
-					spinStatus = "spun"
-					Notify("fruit", "Fruit spun successfully!", 5)
-				elseif status == "NoMoney" then
-					spinStatus = "no Beli (costs $" .. info.Cost .. ")"
-					wait = 60
-					NotifyEvery("spinmoney", 60, "fruit", "Not enough Beli to spin (costs $" .. info.Cost .. ")", 4)
-				else
-					spinStatus = "retrying"
-				end
-			end
-		end
-		nextSpin = os.clock() + wait
-		spinBusy = false
-	end)
 end
 
 -- ================= EVENTS & ANTI-AFK =================
@@ -966,8 +972,14 @@ RunService.Heartbeat:Connect(function()
 	lastUpdate = now
 
 	if CONFIG.AutoStats then AutoStats() end
-	if CONFIG.AutoSpin then AutoSpin() end
-	if CONFIG.AutoBusoFarm then SpamEnhancementHaki() end
+	if CONFIG.AutoBusoFarm then
+		SpamEnchantmentKey()
+	elseif CONFIG.AutoBuso then
+		EnsureBuso()
+	end
+	if CONFIG.AutoKen and not CONFIG.AutoKenFarm then
+		EnsureKen()
+	end
 
 	local root = GetRoot()
 	if not root then return end
@@ -977,7 +989,11 @@ RunService.Heartbeat:Connect(function()
 		KillAura(root)
 		return
 	end
-	if CONFIG.Enabled then Farm(root) end
+	if CONFIG.AutoBoss then
+		FarmBoss(root)
+		return
+	end
+	if CONFIG.AutoFarm then FarmLevel(root) end
 end)
 
 -- ================= MODERN MINIMALIST INTERFACE =================
@@ -1089,7 +1105,7 @@ OpenButton.MouseLeave:Connect(function()
 end)
 
 local Main = Create("Frame", ScreenGui, {
-	Size = UDim2.new(0, 540, 0, 380),
+	Size = UDim2.new(0, 560, 0, 400),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
 	BackgroundColor3 = THEME.Bg,
@@ -1101,8 +1117,8 @@ local Main = Create("Frame", ScreenGui, {
 AddCorner(Main, 12)
 AddStroke(Main, THEME.Border, 1)
 Create("UISizeConstraint", Main, {
-	MaxSize = Vector2.new(600, 440),
-	MinSize = Vector2.new(360, 260),
+	MaxSize = Vector2.new(620, 460),
+	MinSize = Vector2.new(360, 280),
 })
 
 local Header = Create("Frame", Main, {
@@ -1120,14 +1136,14 @@ Create("Frame", Main, {
 local StatusDot = Create("Frame", Header, {
 	Position = UDim2.fromOffset(16, 19),
 	Size = UDim2.fromOffset(6, 6),
-	BackgroundColor3 = THEME.Success,
+	BackgroundColor3 = THEME.Muted,
 	BorderSizePixel = 0,
 })
 AddCorner(StatusDot, 3)
 
 Create("TextLabel", Header, {
 	Position = UDim2.fromOffset(30, 0),
-	Size = UDim2.new(0, 200, 1, 0),
+	Size = UDim2.new(0, 160, 1, 0),
 	BackgroundTransparency = 1,
 	Text = "NA CHEAT",
 	TextColor3 = THEME.Text,
@@ -1168,7 +1184,7 @@ Close.MouseLeave:Connect(function()
 end)
 
 local Sidebar = Create("ScrollingFrame", Main, {
-	Size = UDim2.new(0, 130, 1, -45),
+	Size = UDim2.new(0, 132, 1, -45),
 	Position = UDim2.fromOffset(0, 45),
 	BackgroundColor3 = THEME.Sidebar,
 	BackgroundTransparency = 0.3,
@@ -1187,15 +1203,15 @@ Create("UIPadding", Sidebar, {
 Create("UIListLayout", Sidebar, { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder })
 
 Create("Frame", Main, {
-	Position = UDim2.fromOffset(130, 45),
+	Position = UDim2.fromOffset(132, 45),
 	Size = UDim2.new(0, 1, 1, -45),
 	BackgroundColor3 = THEME.Border,
 	BorderSizePixel = 0,
 })
 
 local ContentHolder = Create("Frame", Main, {
-	Position = UDim2.fromOffset(131, 45),
-	Size = UDim2.new(1, -131, 1, -45),
+	Position = UDim2.fromOffset(133, 45),
+	Size = UDim2.new(1, -133, 1, -45),
 	BackgroundTransparency = 1,
 })
 
@@ -1487,134 +1503,45 @@ local function MakeInfoCard(rowTitles)
 	return outputs
 end
 
--- ================= PAGES =================
-Page("Main")
+local function MakeListBox(height)
+	order += 1
+	local scroll = Create("ScrollingFrame", Body, {
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = order,
+		BackgroundColor3 = THEME.InputBg,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = THEME.Border,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	})
+	AddCorner(scroll, 8)
+	AddStroke(scroll, THEME.Border, 1)
+	Create("UIPadding", scroll, { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) })
+	Create("UIListLayout", scroll, { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder })
+	return scroll
+end
+
+-- ================= TAB 1: AUTOFARM =================
+Page("Autofarm")
 Section("Overview")
-local mainRows = MakeInfoCard({ "Level", "Current Quest", "Target Enemy", "Free Stat Points", "Fruit Spin" })
-local StatLevel, StatQuest, StatEnemy, StatPoints, StatSpin = mainRows[1], mainRows[2], mainRows[3], mainRows[4], mainRows[5]
+local statusRows = MakeInfoCard({ "Level", "Beli", "Active Quest", "Target" })
+local StatLevel, StatBeli, StatQuest, StatEnemy = statusRows[1], statusRows[2], statusRows[3], statusRows[4]
 
-Section("Configuration")
-ConfigToggle("Anti AFK", "AntiAFK")
-ConfigToggle("Notifications", "Notifications")
-ActionButton("Save Settings", THEME.Accent, function()
-	local ok, err = SaveConfig()
-	if ok then
-		Notify("complete", "Settings saved! Auto-loads on next execute", 4)
-	else
-		Notify("info", "Save failed: " .. tostring(err), 4)
-	end
-end)
-ActionButton("Reset Default Settings", nil, function()
-	CONFIG = CloneTable(DEFAULT_CONFIG)
-	for _, refresh in ipairs(uiRefreshers) do refresh() end
-	SaveConfig()
-	Notify("info", "Settings reset to default", 3)
-end)
-
-Page("Auto Farm")
-Section("Farm & Kill Aura")
-ConfigToggle("Auto Farm", "Enabled", function(on)
+Section("Auto Farm Level")
+ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	ResetQuest()
-	if not on then
-		StopPatrol()
-		if not CONFIG.KillAura then RestoreHitboxes() end
-	end
-end)
-ConfigToggle("Kill Aura (All Island Mobs)", "KillAura", function(on)
-	if on then
-		local root = GetRoot()
-		killAuraOrigin = root and root.Position or nil
-	else
-		StopPatrol()
-		if not CONFIG.Enabled then RestoreHitboxes() end
-	end
-end)
-InputRow("Kill Aura Range (studs)", tostring(CONFIG.KillAuraRange), "100 - 5000", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 100 and n <= 5000 then
-		CONFIG.KillAuraRange = math.floor(n)
-		Notify("farm", "Kill Aura range: " .. CONFIG.KillAuraRange .. " studs", 3)
-	else
-		Notify("info", "Use a value between 100 and 5000", 3)
-	end
-	box.Text = tostring(CONFIG.KillAuraRange)
-end, function() return tostring(CONFIG.KillAuraRange) end)
-
-Section("Combat & Positioning")
-local _, refreshMelee
-local _, refreshSword
-_, refreshMelee = ConfigToggle("Auto Equip Melee", "AutoMelee", function(on)
-	if on and CONFIG.AutoSword then
-		CONFIG.AutoSword = false
-		if refreshSword then refreshSword(true) end
-	end
-end)
-_, refreshSword = ConfigToggle("Auto Equip Sword", "AutoSword", function(on)
-	if on and CONFIG.AutoMelee then
-		CONFIG.AutoMelee = false
-		if refreshMelee then refreshMelee(true) end
-	end
+	if not on then StopPatrol() end
 end)
 
-local PosButton = ActionButton("Farm Position: " .. string.upper(CONFIG.FarmPosition), nil)
-PosButton.Activated:Connect(function()
-	CONFIG.FarmPosition = CONFIG.FarmPosition == "Above" and "Behind" or "Above"
-	PosButton.Text = "Farm Position: " .. string.upper(CONFIG.FarmPosition)
-	Notify("farm", "Farm position: " .. CONFIG.FarmPosition, 2)
-end)
-table.insert(uiRefreshers, function()
-	PosButton.Text = "Farm Position: " .. string.upper(CONFIG.FarmPosition)
-end)
-
-InputRow("Farm Height (studs)", tostring(CONFIG.FarmHeight), "1 - 20", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 1 and n <= 20 then
-		CONFIG.FarmHeight = n
-		Notify("farm", "Farm height set: " .. n, 3)
-	else
-		Notify("info", "Use a value between 1 and 20", 3)
-	end
-	box.Text = tostring(CONFIG.FarmHeight)
-end, function() return tostring(CONFIG.FarmHeight) end)
-
-Section("Hitbox")
-ConfigToggle("Expand NPC Hitbox", "ExpandHitbox", function(on)
-	if not on then RestoreHitboxes() end
-end)
-InputRow("Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "2 - 500", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 2 and n <= 500 then
-		CONFIG.HitboxSize = n
-		Notify("farm", "Hitbox size set: " .. n, 3)
-	else
-		Notify("info", "Use a value between 2 and 500", 3)
-	end
-	box.Text = tostring(CONFIG.HitboxSize)
-end, function() return tostring(CONFIG.HitboxSize) end)
-
-Section("Quests & Tool")
 local ModeButton = ActionButton(
-	CONFIG.QuestMode == "Manual" and (CONFIG.ManualQuest and ("Mode: MANUAL (" .. CONFIG.ManualQuest.Group .. ")") or "Mode: MANUAL (choose below)") or "Mode: AUTO (best quest)",
+	CONFIG.QuestMode == "Manual" and (CONFIG.ManualQuest and ("Quest Mode: MANUAL (" .. CONFIG.ManualQuest.Group .. ")") or "Quest Mode: MANUAL (choose below)") or "Quest Mode: AUTO (best quest)",
 	CONFIG.QuestMode == "Manual" and THEME.Warn or THEME.Accent
 )
-ConfigToggle("Ignore Bosses", "IgnoreBossQuests", ResetQuest)
+ConfigToggle("Ignore Boss Quests", "IgnoreBossQuests", ResetQuest)
 
-order += 1
-local QuestScroll = Create("ScrollingFrame", Body, {
-	Size = UDim2.new(1, 0, 0, 130),
-	LayoutOrder = order,
-	BackgroundColor3 = THEME.InputBg,
-	BorderSizePixel = 0,
-	ScrollBarThickness = 3,
-	ScrollBarImageColor3 = THEME.Border,
-	CanvasSize = UDim2.new(),
-	AutomaticCanvasSize = Enum.AutomaticSize.Y,
-	Visible = CONFIG.QuestMode == "Manual",
-})
-AddCorner(QuestScroll, 8)
-AddStroke(QuestScroll, THEME.Border, 1)
-Create("UIPadding", QuestScroll, { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) })
-Create("UIListLayout", QuestScroll, { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder })
+local QuestScroll = MakeListBox(115)
+QuestScroll.Visible = CONFIG.QuestMode == "Manual"
 
 local function RefreshQuestList()
 	for _, child in ipairs(QuestScroll:GetChildren()) do
@@ -1642,7 +1569,7 @@ local function RefreshQuestList()
 			end
 			CONFIG.ManualQuest = q
 			ResetQuest()
-			ModeButton.Text = "Mode: MANUAL (" .. q.Group .. ")"
+			ModeButton.Text = "Quest Mode: MANUAL (" .. q.Group .. ")"
 			Notify("farm", "Manual quest: " .. q.Group, 3)
 		end)
 	end
@@ -1653,63 +1580,215 @@ ModeButton.Activated:Connect(function()
 	CONFIG.QuestMode = manual and "Manual" or "Auto"
 	CONFIG.ManualQuest = nil
 	QuestScroll.Visible = manual
-	ModeButton.Text = manual and "Mode: MANUAL (choose below)" or "Mode: AUTO (best quest)"
+	ModeButton.Text = manual and "Quest Mode: MANUAL (choose below)" or "Quest Mode: AUTO (best quest)"
 	ModeButton.BackgroundColor3 = manual and THEME.Warn or THEME.Accent
 	if manual then RefreshQuestList() end
 	ResetQuest()
-	Notify("farm", manual and "Manual mode: choose a quest" or "Auto mode (best quest)", 3)
 end)
 
-InputRow("Fallback Tool Name", CONFIG.ToolName, "e.g. Combat", function(box)
+Section("Choose Weapon")
+local WEAPON_MODE_LABELS = {
+	AutoMelee = "Weapon Mode: AUTO MELEE",
+	AutoSword = "Weapon Mode: AUTO SWORD",
+	Custom = "Weapon Mode: SELECTED WEAPON",
+}
+
+local WeaponModeBtn = ActionButton(WEAPON_MODE_LABELS[CONFIG.WeaponMode] or WEAPON_MODE_LABELS.AutoMelee, nil)
+local SelectedWeaponLbl = InputRow("Selected Weapon", CONFIG.SelectedWeapon, "Weapon name", function(box)
 	if box.Text ~= "" then
-		CONFIG.ToolName = box.Text
-		Notify("farm", "Tool set: " .. box.Text, 3)
+		CONFIG.SelectedWeapon = box.Text
+		CONFIG.WeaponMode = "Custom"
+		WeaponModeBtn.Text = WEAPON_MODE_LABELS.Custom
+		Notify("farm", "Weapon selected: " .. box.Text, 3)
 	end
-end, function() return CONFIG.ToolName end)
+end, function() return CONFIG.SelectedWeapon end)
 
-Page("Haki Farm")
-Section("Enhancement Haki (Buso)")
-ConfigToggle("Farm Enhancement Haki (Spam J)", "AutoBusoFarm")
-local busoRows = MakeInfoCard({ "Buso Active", "Haki Exp", "Haki Stage" })
-local BusoActiveLbl, BusoExpLbl, BusoStageLbl = busoRows[1], busoRows[2], busoRows[3]
+WeaponModeBtn.Activated:Connect(function()
+	if CONFIG.WeaponMode == "AutoMelee" then
+		CONFIG.WeaponMode = "AutoSword"
+	elseif CONFIG.WeaponMode == "AutoSword" then
+		CONFIG.WeaponMode = "Custom"
+	else
+		CONFIG.WeaponMode = "AutoMelee"
+	end
+	WeaponModeBtn.Text = WEAPON_MODE_LABELS[CONFIG.WeaponMode]
+	Notify("farm", WeaponModeBtn.Text, 2)
+end)
+table.insert(uiRefreshers, function()
+	WeaponModeBtn.Text = WEAPON_MODE_LABELS[CONFIG.WeaponMode] or WEAPON_MODE_LABELS.AutoMelee
+end)
 
-Section("Observation Haki (Ken)")
-ConfigToggle("Auto Farm Ken (Haki NPC)", "AutoKenFarm", function(on)
+local WeaponScroll = MakeListBox(96)
+local function RefreshWeaponList()
+	for _, child in ipairs(WeaponScroll:GetChildren()) do
+		if child:IsA("TextButton") then child:Destroy() end
+	end
+	for i, tool in ipairs(GetTools()) do
+		local tip = tool.ToolTip ~= "" and (" [" .. tool.ToolTip .. "]") or ""
+		local isSelected = CONFIG.WeaponMode == "Custom" and CONFIG.SelectedWeapon == tool.Name
+		local btn = Create("TextButton", WeaponScroll, {
+			Size = UDim2.new(1, -4, 0, 26),
+			LayoutOrder = i,
+			BorderSizePixel = 0,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			BackgroundColor3 = isSelected and THEME.Accent or THEME.Card,
+			TextColor3 = THEME.Text,
+			Text = ("  %s%s"):format(tool.Name, tip),
+		})
+		AddCorner(btn, 5)
+		btn.Activated:Connect(function()
+			CONFIG.SelectedWeapon = tool.Name
+			CONFIG.WeaponMode = "Custom"
+			SelectedWeaponLbl.Text = tool.Name
+			WeaponModeBtn.Text = WEAPON_MODE_LABELS.Custom
+			Notify("farm", "Weapon selected: " .. tool.Name, 3)
+			RefreshWeaponList()
+		end)
+	end
+end
+ActionButton("Refresh Weapon List", nil, RefreshWeaponList)
+
+Section("Boss Farm")
+ConfigToggle("Auto Farm Boss", "AutoBoss", function(on)
 	if not on then StopPatrol() end
 end)
-ConfigToggle("Fallback to Nearest NPC", "KenFallbackAny")
-local kenRows = MakeInfoCard({ "Ken Unlocked", "Ken Active", "Ken Exp", "Dodges" })
-local KenUnlockedLbl, KenActiveLbl, KenExpLbl, KenDodgesLbl = kenRows[1], kenRows[2], kenRows[3], kenRows[4]
+ConfigToggle("Auto Accept Boss Quest", "TakeBossQuest")
 
-Page("Stats")
+local BossScroll = MakeListBox(120)
+local function RefreshBossList()
+	for _, child in ipairs(BossScroll:GetChildren()) do
+		if child:IsA("TextButton") then child:Destroy() end
+	end
+	local enemiesFolder = workspace:FindFirstChild("Enemies")
+	local now = os.clock()
+	for i, boss in ipairs(GetBossList()) do
+		local alive = false
+		if enemiesFolder then
+			for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+				if IsAliveEnemy(enemy, now) and string.find(enemy.Name, boss.Enemy, 1, true) then
+					alive = true
+					break
+				end
+			end
+		end
+		local selected = CONFIG.SelectedBoss == boss.Enemy
+		local btn = Create("TextButton", BossScroll, {
+			Size = UDim2.new(1, -4, 0, 26),
+			LayoutOrder = i,
+			BorderSizePixel = 0,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			BackgroundColor3 = selected and THEME.Accent or THEME.Card,
+			TextColor3 = alive and THEME.Success or THEME.Text,
+			Text = ("  %s (Lv %d) %s"):format(boss.Enemy, boss.LevelReq, alive and "[ALIVE]" or ""),
+		})
+		AddCorner(btn, 5)
+		btn.Activated:Connect(function()
+			CONFIG.SelectedBoss = boss.Enemy
+			ResetQuest()
+			Notify("boss", "Selected boss: " .. boss.Enemy, 3)
+			RefreshBossList()
+		end)
+	end
+end
+ActionButton("Refresh Boss List", nil, RefreshBossList)
+
+Section("Kill Aura Farm")
+ConfigToggle("Kill Aura (Nearby Mobs)", "KillAura", function(on)
+	if on then
+		local root = GetRoot()
+		killAuraOrigin = root and root.Position or nil
+	else
+		StopPatrol()
+	end
+end)
+InputRow("Kill Aura Distance (studs)", tostring(CONFIG.KillAuraRange), "50 - 5000", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 50 and n <= 5000 then
+		CONFIG.KillAuraRange = math.floor(n)
+		Notify("farm", "Kill Aura distance: " .. CONFIG.KillAuraRange .. " studs", 3)
+	else
+		Notify("info", "Use a value between 50 and 5000", 3)
+	end
+	box.Text = tostring(CONFIG.KillAuraRange)
+end, function() return tostring(CONFIG.KillAuraRange) end)
+ActionButton("Set Kill Aura Center Here", nil, function()
+	local root = GetRoot()
+	if root then
+		killAuraOrigin = root.Position
+		Notify("farm", "Kill Aura center updated to current position", 3)
+	end
+end)
+
+-- ================= TAB 2: STAT =================
+Page("Stat")
 Section("Point Allocation")
 ConfigToggle("Auto Stats", "AutoStats")
-Section("Target Stats")
+Section("Select Stats")
 for _, stat in ipairs(STATS) do
 	Toggle(stat.Label,
 		function() return CONFIG.Stats[stat.Key] end,
 		function(value) CONFIG.Stats[stat.Key] = value end)
 end
 
-Page("Chests")
+-- ================= TAB 3: FARM OTHER =================
+Page("Farm Other")
+Section("Enchantment Haki (Spam J)")
+ConfigToggle("Auto Farm Enchantment (Spam J)", "AutoBusoFarm")
+local busoRows = MakeInfoCard({ "Enchantment Active", "Haki Exp", "Stage" })
+local BusoActiveLbl, BusoExpLbl, BusoStageLbl = busoRows[1], busoRows[2], busoRows[3]
+
+Section("Observation Haki (Ken)")
+ConfigToggle("Auto Farm Observation (Haki NPC)", "AutoKenFarm", function(on)
+	if not on then StopPatrol() end
+end)
+ConfigToggle("Fallback to Nearest NPC", "KenFallbackAny")
+local kenRows = MakeInfoCard({ "Ken Unlocked", "Ken Active", "Ken Exp", "Dodges" })
+local KenUnlockedLbl, KenActiveLbl, KenExpLbl, KenDodgesLbl = kenRows[1], kenRows[2], kenRows[3], kenRows[4]
+
 Section("Chest Farm")
-ConfigToggle("Auto Chest", "AutoChest", function(on)
+ConfigToggle("Farm Chest (Tele All Chests)", "AutoChest", function(on)
 	chestTarget = nil
 	chestCount = 0
 	table.clear(chestVisited)
 	if on and not workspace:FindFirstChild("Chests") then
-		Notify("info", "Workspace.Chests folder not found")
+		Notify("info", "Workspace.Chests folder not found", 3)
 	end
 end)
 
-Page("Fruit")
-Section("Fruit Gacha")
-ConfigToggle("Auto Spin Fruit", "AutoSpin", function(on)
-	nextSpin = 0
-	spinStatus = on and "checking" or "off"
+-- ================= TAB 4: SETTING =================
+Page("Setting")
+Section("Haki Automation")
+ConfigToggle("Auto Use Enchantment", "AutoBuso")
+ConfigToggle("Auto Use Observation", "AutoKen")
+
+Section("General")
+ConfigToggle("Anti AFK", "AntiAFK")
+ConfigToggle("Notifications", "Notifications")
+
+Section("Config Storage")
+ActionButton("Save Settings", THEME.Accent, function()
+	local ok, err = SaveConfig()
+	if ok then
+		Notify("complete", "Settings saved! Auto-loads on next execute", 4)
+	else
+		Notify("info", "Save failed: " .. tostring(err), 4)
+	end
+end)
+ActionButton("Reset Default Settings", nil, function()
+	CONFIG = CloneTable(DEFAULT_CONFIG)
+	for _, refresh in ipairs(uiRefreshers) do refresh() end
+	SaveConfig()
+	Notify("info", "Settings reset to default", 3)
 end)
 
-SelectPage("Main")
+-- ================= INITIALIZE UI =================
+SelectPage("Autofarm")
+RefreshWeaponList()
+RefreshBossList()
 
 local wasOpenDragged = MakeDraggable(OpenButton, OpenButton)
 MakeDraggable(Header, Main)
@@ -1717,17 +1796,20 @@ MakeDraggable(Header, Main)
 OpenButton.Activated:Connect(function()
 	if wasOpenDragged() then return end
 	Main.Visible = not Main.Visible
-	if Main.Visible and QuestScroll.Visible then RefreshQuestList() end
+	if Main.Visible then
+		RefreshWeaponList()
+		RefreshBossList()
+		if QuestScroll.Visible then RefreshQuestList() end
+	end
 end)
 Close.Activated:Connect(function() Main.Visible = false end)
 
 task.spawn(function()
 	while ScreenGui.Parent do
 		StatLevel.Text = tostring(GetValue("Level", 1))
+		StatBeli.Text = "$" .. Fmt(GetBeli())
 		StatQuest.Text = currentQuestName or "None"
 		StatEnemy.Text = currentEnemyName or "None"
-		StatPoints.Text = Fmt(GetValue("AvailablePoints", 0))
-		StatSpin.Text = spinStatus
 
 		local busoVal = LocalPlayer:FindFirstChild("Buso")
 		local hakiExp = GetValue("HakiExp", 0)
@@ -1745,10 +1827,10 @@ task.spawn(function()
 		KenExpLbl.Text = ("%s / 5,000"):format(Fmt(GetValue("InstinctExp", 0)))
 		KenDodgesLbl.Text = ("%s / %s"):format(tostring(GetValue("InstinctDodges", 0)), tostring(GetValue("InstinctMaxDodges", 0)))
 
-		local anyActive = CONFIG.Enabled or CONFIG.KillAura or CONFIG.AutoKenFarm or CONFIG.AutoChest or CONFIG.AutoBusoFarm
+		local anyActive = CONFIG.AutoFarm or CONFIG.AutoBoss or CONFIG.KillAura or CONFIG.AutoKenFarm or CONFIG.AutoChest or CONFIG.AutoBusoFarm
 		StatusDot.BackgroundColor3 = anyActive and THEME.Success or THEME.Muted
 		task.wait(1)
 	end
 end)
 
-Notify("info", loadedFromDisk and "Loaded saved settings!" or "System loaded!", 5)
+Notify("info", loadedFromDisk and "Loaded saved settings!" or "NA CHEAT Hub loaded!", 4)
