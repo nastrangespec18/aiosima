@@ -150,6 +150,7 @@ local lastQuestTry, lastM1, lastUpdate, combo = 0, 0, 0, 1
 local patrolAngle, patrolTween = 0, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
+local isAimingCombat = false
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -516,11 +517,55 @@ local function FindAttackRemote(tool)
 	return nil
 end
 
-local function Attack(tool)
+local function RestoreCameraAndRotate()
+	if not isAimingCombat then return end
+	isAimingCombat = false
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.AutoRotate = true
+	end
+
+	local cam = workspace.CurrentCamera
+	if cam and cam.CameraType == Enum.CameraType.Scriptable then
+		cam.CameraType = Enum.CameraType.Custom
+	end
+end
+
+local function AimAtPosition(root, aimPos)
+	isAimingCombat = true
+	local char = root.Parent
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.AutoRotate = false
+	end
+
+	root.CFrame = CFrame.lookAt(root.Position, aimPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	local cam = workspace.CurrentCamera
+	if cam then
+		local camOffset = cam.CFrame.Position - aimPos
+		local dist = math.clamp(camOffset.Magnitude, 8, 18)
+		local dir = camOffset.Magnitude > 1e-3 and camOffset.Unit or Vector3.new(0, 0.35, -1).Unit
+		local camPos = aimPos + dir * dist + Vector3.new(0, 2, 0)
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = CFrame.lookAt(camPos, aimPos)
+	end
+end
+
+local function Attack(tool, aimPos)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
+
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if root and aimPos then
+		AimAtPosition(root, aimPos)
+	end
 
 	tool.Enabled = true
 	pcall(tool.Activate, tool)
@@ -528,9 +573,19 @@ local function Attack(tool)
 	local remote = FindAttackRemote(tool)
 	if remote then
 		if remote:IsA("RemoteEvent") then
-			remote:FireServer(combo)
+			if aimPos then
+				pcall(remote.FireServer, remote, combo, aimPos)
+			else
+				pcall(remote.FireServer, remote, combo)
+			end
 		elseif remote:IsA("RemoteFunction") then
-			task.spawn(pcall, remote.InvokeServer, remote, combo)
+			task.spawn(function()
+				if aimPos then
+					pcall(remote.InvokeServer, remote, combo, aimPos)
+				else
+					pcall(remote.InvokeServer, remote, combo)
+				end
+			end)
 		end
 	end
 
@@ -580,6 +635,7 @@ local function GetSpawnPosition(name)
 end
 
 local function StopPatrol()
+	RestoreCameraAndRotate()
 	if patrolTween then
 		patrolTween:Cancel()
 		patrolTween = nil
@@ -587,6 +643,7 @@ local function StopPatrol()
 end
 
 local function Patrol(root, enemyName)
+	RestoreCameraAndRotate()
 	if patrolTween and patrolTween.PlaybackState == Enum.PlaybackState.Playing then return end
 	NotifyEvery("patrol", 20, "farm", "Searching for " .. enemyName .. "...", 3)
 	local center = GetSpawnPosition(enemyName) or root.Position
@@ -628,6 +685,7 @@ local function EngageTarget(root, target, tool)
 		elseif (now - lastTargetDmgTime) >= 5 then
 			enemyIgnore[target] = now + 10
 			lastTarget = nil
+			RestoreCameraAndRotate()
 			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
 			return
 		end
@@ -638,17 +696,16 @@ local function EngageTarget(root, target, tool)
 	local aimCFrame = GetBehindEnemyCFrame(targetRoot, hitPart, 3.2, 0.5)
 
 	root.CFrame = aimCFrame
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-
-	-- Đảm bảo nhân vật luôn quay mặt về phía quái ngay tại thời điểm tung đòn
-	root.CFrame = CFrame.lookAt(root.Position, hitPart.Position)
-	Attack(tool)
+	AimAtPosition(root, hitPart.Position)
+	Attack(tool, hitPart.Position)
 end
 
 local function FarmLevel(root)
 	local quest = CONFIG.QuestMode == "Manual" and CONFIG.ManualQuest or GetBestQuest()
-	if not quest then return end
+	if not quest then
+		RestoreCameraAndRotate()
+		return
+	end
 	StartQuest(quest)
 	local tool = EquipTool()
 
@@ -664,6 +721,7 @@ end
 
 local function FarmBoss(root)
 	if not CONFIG.SelectedBoss then
+		RestoreCameraAndRotate()
 		NotifyEvery("noboss_sel", 15, "boss", "Select a boss in Autofarm -> Boss Farm", 3)
 		return
 	end
@@ -685,6 +743,7 @@ local function FarmBoss(root)
 	local target = FindEnemy(CONFIG.SelectedBoss, root)
 	if not target then
 		lastTarget = nil
+		RestoreCameraAndRotate()
 		local spawnPos = GetSpawnPosition(CONFIG.SelectedBoss)
 		if spawnPos then
 			StopPatrol()
@@ -704,7 +763,10 @@ end
 local function KillAura(root)
 	if not killAuraOrigin then killAuraOrigin = root.Position end
 	local enemies = workspace:FindFirstChild("Enemies")
-	if not enemies then return end
+	if not enemies then
+		RestoreCameraAndRotate()
+		return
+	end
 
 	local now = os.clock()
 	local best, bestDist = nil, math.huge
@@ -722,6 +784,7 @@ local function KillAura(root)
 
 	if not best then
 		lastTarget = nil
+		RestoreCameraAndRotate()
 		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for nearby mobs", 3)
 		return
 	end
@@ -952,6 +1015,7 @@ end)
 LocalPlayer.CharacterAdded:Connect(function()
 	lastTarget = nil
 	killAuraOrigin = nil
+	isAimingCombat = false
 	Notify("info", "Character respawned", 2)
 end)
 
@@ -982,7 +1046,10 @@ RunService.Heartbeat:Connect(function()
 	end
 
 	local root = GetRoot()
-	if not root then return end
+	if not root then
+		RestoreCameraAndRotate()
+		return
+	end
 	if CONFIG.AutoKenFarm and AutoKenFarm(root) then return end
 	if CONFIG.AutoChest and AutoChest(root) then return end
 	if CONFIG.KillAura then
@@ -993,7 +1060,11 @@ RunService.Heartbeat:Connect(function()
 		FarmBoss(root)
 		return
 	end
-	if CONFIG.AutoFarm then FarmLevel(root) end
+	if CONFIG.AutoFarm then
+		FarmLevel(root)
+		return
+	end
+	RestoreCameraAndRotate()
 end)
 
 -- ================= MODERN MINIMALIST INTERFACE =================
