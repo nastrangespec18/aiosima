@@ -45,6 +45,8 @@ local DEFAULT_CONFIG = {
 	SpinPosition = false,
 	TweenSpeed = 350,
 	InstantTele = false,
+	HitboxBuff = true,
+	HitboxSize = 18,
 	-- Weapon
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
@@ -158,6 +160,7 @@ local spinAngle = 0
 local movePart = nil
 local activeMoveTween = nil
 local moveGoalCFrame = nil
+local playerHitbox = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -277,7 +280,7 @@ local function NotifyEvery(key, cooldown, kind, message, duration)
 	Notify(kind, message, duration)
 end
 
--- ================= HELPERS & MOVEMENT =================
+-- ================= HELPERS, HITBOX & MOVEMENT =================
 local function Fmt(n)
 	return (tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
 end
@@ -312,6 +315,38 @@ local function GetTools()
 		end
 	end
 	return tools
+end
+
+local function UpdatePlayerHitbox(root, char)
+	if not root or not char then return end
+	if not CONFIG.HitboxBuff then
+		if playerHitbox and playerHitbox.Parent then
+			playerHitbox.Size = Vector3.new(2, 2, 1)
+			playerHitbox.Transparency = 1
+		end
+		return
+	end
+
+	if not playerHitbox or playerHitbox.Parent ~= char then
+		playerHitbox = char:FindFirstChild("NA_PlayerHitbox")
+		if not playerHitbox then
+			playerHitbox = Instance.new("Part")
+			playerHitbox.Name = "NA_PlayerHitbox"
+			playerHitbox.Shape = Enum.PartType.Ball
+			playerHitbox.Material = Enum.Material.ForceField
+			playerHitbox.Transparency = 0.88
+			playerHitbox.CanCollide = false
+			playerHitbox.Massless = true
+			playerHitbox.Anchored = false
+			playerHitbox.Parent = char
+		end
+	end
+
+	local diameter = math.max(4, tonumber(CONFIG.HitboxSize) or 18)
+	playerHitbox.Size = Vector3.new(diameter, diameter, diameter)
+	playerHitbox.Transparency = 0.88
+	playerHitbox.CFrame = root.CFrame
+	playerHitbox.AssemblyLinearVelocity = Vector3.zero
 end
 
 local function GetStandOffset()
@@ -359,7 +394,7 @@ local function ApplyCharacterNoClip(char, hum)
 	end
 	if char then
 		for _, child in ipairs(char:GetChildren()) do
-			if child:IsA("BasePart") then
+			if child:IsA("BasePart") and child.Name ~= "NA_PlayerHitbox" then
 				child.CanCollide = false
 				child.AssemblyLinearVelocity = Vector3.zero
 			end
@@ -377,7 +412,6 @@ local function RestoreCharacterMovement()
 	end
 end
 
--- Returns true when character has reached within tolerance of targetCFrame
 local function ToPos(targetCFrame, lookAtPos, arriveDist)
 	local root, char, hum = GetRoot()
 	if not root or not hum then return false end
@@ -392,6 +426,7 @@ local function ToPos(targetCFrame, lookAtPos, arriveDist)
 		root.CFrame = finalCF
 		root.AssemblyLinearVelocity = Vector3.zero
 		if movePart then movePart.CFrame = finalCF end
+		UpdatePlayerHitbox(root, char)
 		return true
 	end
 
@@ -417,6 +452,7 @@ local function ToPos(targetCFrame, lookAtPos, arriveDist)
 	local currentCF = lookAtPos and CFrame.lookAt(part.Position, lookAtPos) or part.CFrame
 	root.CFrame = currentCF
 	root.AssemblyLinearVelocity = Vector3.zero
+	UpdatePlayerHitbox(root, char)
 	return (root.Position - targetCFrame.Position).Magnitude <= arriveDist
 end
 
@@ -441,7 +477,8 @@ local function AutoHaki()
 	end
 end
 
-local function ControlEnemy(enemy)
+-- Giữ nguyên Size của NPC để không bị desync hitbox/vị trí
+local function StabilizeEnemy(enemy)
 	if not enemy then return end
 	pcall(function()
 		local hum = enemy:FindFirstChildOfClass("Humanoid")
@@ -452,8 +489,6 @@ local function ControlEnemy(enemy)
 		local eRoot = enemy:FindFirstChild("HumanoidRootPart")
 		if eRoot then
 			eRoot.CanCollide = false
-			eRoot.Size = Vector3.new(1, 1, 1)
-			eRoot.AssemblyLinearVelocity = Vector3.zero
 		end
 		local head = enemy:FindFirstChild("Head")
 		if head and head:IsA("BasePart") then
@@ -778,13 +813,17 @@ local function EngageTarget(root, target, tool)
 		AutoHaki()
 	end
 
-	ControlEnemy(target)
+	StabilizeEnemy(target)
 
 	local targetRoot = target.HumanoidRootPart
 	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
 	local goalPos = targetRoot.Position + GetStandOffset()
-	local reached = ToPos(CFrame.new(goalPos), hitPart.Position, math.max(8, (tonumber(CONFIG.FarmDistance) or 8) + 4))
+	local effectiveRange = math.max(8, (tonumber(CONFIG.FarmDistance) or 8) + 4)
+	if CONFIG.HitboxBuff then
+		effectiveRange = math.max(effectiveRange, (tonumber(CONFIG.HitboxSize) or 18) * 0.5 + 4)
+	end
 
+	local reached = ToPos(CFrame.new(goalPos), hitPart.Position, effectiveRange)
 	if reached then
 		Attack(tool)
 	end
@@ -1022,7 +1061,7 @@ local function AutoKenFarm(root)
 		return true
 	end
 
-	ControlEnemy(target)
+	StabilizeEnemy(target)
 	local targetRoot = target.HumanoidRootPart
 	local maxDodges = GetValue("InstinctMaxDodges", 0)
 	local dodges = GetValue("InstinctDodges", 0)
@@ -1087,6 +1126,7 @@ end)
 LocalPlayer.CharacterAdded:Connect(function()
 	lastTarget = nil
 	killAuraOrigin = nil
+	playerHitbox = nil
 	StopMove()
 	Notify("info", "Character respawned", 2)
 end)
@@ -1117,8 +1157,10 @@ RunService.Heartbeat:Connect(function()
 		EnsureKen()
 	end
 
-	local root = GetRoot()
+	local root, char = GetRoot()
 	if not root then return end
+	UpdatePlayerHitbox(root, char)
+
 	if CONFIG.AutoKenFarm and AutoKenFarm(root) then return end
 	if CONFIG.AutoChest and AutoChest(root) then return end
 	if CONFIG.KillAura then
@@ -1701,6 +1743,24 @@ InputRow("Tween Speed", tostring(CONFIG.TweenSpeed), "80 - 1500", function(box)
 	end
 	box.Text = tostring(CONFIG.TweenSpeed)
 end, function() return tostring(CONFIG.TweenSpeed) end)
+
+Section("Player Hitbox Buff")
+ConfigToggle("Buff Player Hitbox (No NPC Desync)", "HitboxBuff", function(on)
+	if not on and playerHitbox and playerHitbox.Parent then
+		playerHitbox.Size = Vector3.new(2, 2, 1)
+		playerHitbox.Transparency = 1
+	end
+end)
+InputRow("Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "4 - 60", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 4 and n <= 60 then
+		CONFIG.HitboxSize = n
+		Notify("farm", "Hitbox size: " .. CONFIG.HitboxSize .. " studs", 3)
+	else
+		Notify("info", "Use a value between 4 and 60", 3)
+	end
+	box.Text = tostring(CONFIG.HitboxSize)
+end, function() return tostring(CONFIG.HitboxSize) end)
 
 local ModeButton = ActionButton(
 	CONFIG.QuestMode == "Manual" and (CONFIG.ManualQuest and ("Quest Mode: MANUAL (" .. CONFIG.ManualQuest.Group .. ")") or "Quest Mode: MANUAL (choose below)") or "Quest Mode: AUTO (best quest)",
