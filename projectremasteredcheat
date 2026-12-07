@@ -46,7 +46,7 @@ local DEFAULT_CONFIG = {
 	TweenSpeed = 350,
 	InstantTele = false,
 	HitboxBuff = true,
-	HitboxSize = 18,
+	HitboxSize = 22,
 	-- Weapon
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
@@ -161,6 +161,7 @@ local movePart = nil
 local activeMoveTween = nil
 local moveGoalCFrame = nil
 local playerHitbox = nil
+local playerHitboxWeld = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -317,36 +318,68 @@ local function GetTools()
 	return tools
 end
 
+local function ClearPlayerHitbox()
+	if playerHitboxWeld and playerHitboxWeld.Parent then
+		pcall(playerHitboxWeld.Destroy, playerHitboxWeld)
+	end
+	playerHitboxWeld = nil
+	if playerHitbox and playerHitbox.Parent then
+		pcall(playerHitbox.Destroy, playerHitbox)
+	end
+	playerHitbox = nil
+end
+
 local function UpdatePlayerHitbox(root, char)
 	if not root or not char then return end
 	if not CONFIG.HitboxBuff then
 		if playerHitbox and playerHitbox.Parent then
 			playerHitbox.Size = Vector3.new(2, 2, 1)
 			playerHitbox.Transparency = 1
+			playerHitbox.CanTouch = false
 		end
 		return
 	end
 
 	if not playerHitbox or playerHitbox.Parent ~= char then
-		playerHitbox = char:FindFirstChild("NA_PlayerHitbox")
-		if not playerHitbox then
-			playerHitbox = Instance.new("Part")
-			playerHitbox.Name = "NA_PlayerHitbox"
-			playerHitbox.Shape = Enum.PartType.Ball
-			playerHitbox.Material = Enum.Material.ForceField
-			playerHitbox.Transparency = 0.88
-			playerHitbox.CanCollide = false
-			playerHitbox.Massless = true
-			playerHitbox.Anchored = false
-			playerHitbox.Parent = char
+		ClearPlayerHitbox()
+		local existing = char:FindFirstChild("NA_PlayerHitbox")
+		if existing and existing:IsA("BasePart") then
+			playerHitbox = existing
+		else
+			local part = Instance.new("Part")
+			part.Name = "NA_PlayerHitbox"
+			part.Shape = Enum.PartType.Ball
+			part.Material = Enum.Material.ForceField
+			part.Color = Color3.fromRGB(88, 125, 255)
+			part.CanCollide = false
+			part.CanTouch = true
+			part.CanQuery = true
+			part.Massless = true
+			part.Anchored = false
+			part.Parent = char
+			playerHitbox = part
 		end
 	end
 
-	local diameter = math.max(4, tonumber(CONFIG.HitboxSize) or 18)
+	local diameter = math.max(4, tonumber(CONFIG.HitboxSize) or 22)
 	playerHitbox.Size = Vector3.new(diameter, diameter, diameter)
-	playerHitbox.Transparency = 0.88
+	playerHitbox.Transparency = 0.82
+	playerHitbox.CanCollide = false
+	playerHitbox.CanTouch = true
+	playerHitbox.CanQuery = true
+	playerHitbox.Massless = true
+	playerHitbox.Anchored = false
 	playerHitbox.CFrame = root.CFrame
-	playerHitbox.AssemblyLinearVelocity = Vector3.zero
+
+	if not playerHitboxWeld or not playerHitboxWeld.Parent or playerHitboxWeld.Part0 ~= root or playerHitboxWeld.Part1 ~= playerHitbox then
+		if playerHitboxWeld then pcall(playerHitboxWeld.Destroy, playerHitboxWeld) end
+		local weld = Instance.new("WeldConstraint")
+		weld.Name = "NA_HitboxWeld"
+		weld.Part0 = root
+		weld.Part1 = playerHitbox
+		weld.Parent = playerHitbox
+		playerHitboxWeld = weld
+	end
 end
 
 local function GetStandOffset()
@@ -820,7 +853,7 @@ local function EngageTarget(root, target, tool)
 	local goalPos = targetRoot.Position + GetStandOffset()
 	local effectiveRange = math.max(8, (tonumber(CONFIG.FarmDistance) or 8) + 4)
 	if CONFIG.HitboxBuff then
-		effectiveRange = math.max(effectiveRange, (tonumber(CONFIG.HitboxSize) or 18) * 0.5 + 4)
+		effectiveRange = math.max(effectiveRange, (tonumber(CONFIG.HitboxSize) or 22) * 0.5 + 4)
 	end
 
 	local reached = ToPos(CFrame.new(goalPos), hitPart.Position, effectiveRange)
@@ -1127,6 +1160,7 @@ LocalPlayer.CharacterAdded:Connect(function()
 	lastTarget = nil
 	killAuraOrigin = nil
 	playerHitbox = nil
+	playerHitboxWeld = nil
 	StopMove()
 	Notify("info", "Character respawned", 2)
 end)
@@ -1746,18 +1780,22 @@ end, function() return tostring(CONFIG.TweenSpeed) end)
 
 Section("Player Hitbox Buff")
 ConfigToggle("Buff Player Hitbox (No NPC Desync)", "HitboxBuff", function(on)
-	if not on and playerHitbox and playerHitbox.Parent then
-		playerHitbox.Size = Vector3.new(2, 2, 1)
-		playerHitbox.Transparency = 1
+	if not on then
+		ClearPlayerHitbox()
+	else
+		local root, char = GetRoot()
+		if root and char then UpdatePlayerHitbox(root, char) end
 	end
 end)
-InputRow("Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "4 - 60", function(box)
+InputRow("Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "4 - 80", function(box)
 	local n = tonumber(box.Text)
-	if n and n >= 4 and n <= 60 then
+	if n and n >= 4 and n <= 80 then
 		CONFIG.HitboxSize = n
+		local root, char = GetRoot()
+		if root and char then UpdatePlayerHitbox(root, char) end
 		Notify("farm", "Hitbox size: " .. CONFIG.HitboxSize .. " studs", 3)
 	else
-		Notify("info", "Use a value between 4 and 60", 3)
+		Notify("info", "Use a value between 4 and 80", 3)
 	end
 	box.Text = tostring(CONFIG.HitboxSize)
 end, function() return tostring(CONFIG.HitboxSize) end)
