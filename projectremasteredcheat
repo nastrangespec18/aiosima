@@ -41,11 +41,13 @@ local DEFAULT_CONFIG = {
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
-	-- Weapon
+	-- Weapon & Combat
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
+	HoverHeight = 7.5,
+	BringRadius = 40,
 	UpdateDelay = 0.05,
-	M1Cooldown = 0.1,
+	M1Cooldown = 0.12,
 	PatrolSpeed = 0.5,
 	-- Stat
 	AutoStats = false,
@@ -149,11 +151,12 @@ local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "Bu
 -- ================= STATE =================
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
-local lastQuestTry, lastM1, lastUpdate, combo = 0, 0, 0, 1
+local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
+local Main = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -357,12 +360,10 @@ local function GetIslandList()
 		})
 	end
 
-	-- 1. Custom saved spots
 	for _, spot in ipairs(customTeleSpots) do
 		addSpot(spot.Name, spot.Position, "Saved")
 	end
 
-	-- 2. Common island / map folders in workspace
 	local candidateContainers = {}
 	for _, folderName in ipairs({ "Map", "Islands", "Island", "Locations", "Spawns", "SpawnLocations", "Portals", "NPCs" }) do
 		local found = workspace:FindFirstChild(folderName)
@@ -378,7 +379,6 @@ local function GetIslandList()
 		end
 	end
 
-	-- 3. Fallback from _WorldOrigin.EnemySpawns if map islands aren't named directly
 	if #list == 0 then
 		local origin = workspace:FindFirstChild("_WorldOrigin")
 		local spawns = origin and origin:FindFirstChild("EnemySpawns")
@@ -392,7 +392,6 @@ local function GetIslandList()
 		end
 	end
 
-	-- 4. Direct workspace children fallback (models/parts with substantial size, excluding player/enemies/chests)
 	if #list == 0 then
 		local excluded = {
 			["Enemies"] = true,
@@ -544,21 +543,9 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION =================
-local skillConfigCache = setmetatable({}, { __mode = "k" })
+-- ================= WEAPON SELECTION & NEW COMBAT =================
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
-
-local function GetToolSkillConfig(tool)
-	local cached = skillConfigCache[tool]
-	if cached then return cached end
-	local setup = tool:FindFirstChild("SkillSetup")
-	if not setup or not setup:IsA("ModuleScript") then return nil end
-	local ok, config = pcall(require, setup)
-	if not ok or type(config) ~= "table" then return nil end
-	skillConfigCache[tool] = config
-	return config
-end
 
 local function GetWeaponAttrType(tool)
 	local wType = tool:GetAttribute("WeaponType") or tool:GetAttribute("Category") or tool:GetAttribute("Type")
@@ -593,7 +580,7 @@ local function FindMeleeTool()
 	for _, tool in ipairs(tools) do
 		local tip = string.lower(tool.ToolTip or "")
 		local lowerName = string.lower(tool.Name)
-		if (tool:FindFirstChild("Remote") or tool:FindFirstChild("SkillSetup")) and not NON_MELEE_TOOLTIPS[tip] and not SWORD_SET[lowerName] then
+		if (tool:FindFirstChild("Handle") or tool:FindFirstChild("SkillSetup")) and not NON_MELEE_TOOLTIPS[tip] and not SWORD_SET[lowerName] then
 			return tool
 		end
 	end
@@ -649,47 +636,9 @@ local function EquipTool()
 	return nil
 end
 
-local function FindAttackRemote(tool)
-	if not tool then return nil end
-	for _, name in ipairs({ "Remote", "M1", "Attack", "Combat", "Melee", "Swing", "Hit", "BasicAttack" }) do
-		local obj = tool:FindFirstChild(name)
-		if obj and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")) then
-			return obj
-		end
-	end
-	local config = GetToolSkillConfig(tool)
-	if config then
-		local r = config.M1Remote or config.AttackRemote or config.BasicRemote
-		if typeof(r) == "Instance" and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
-			return r
-		end
-	end
-	return nil
-end
-
-local function Attack(tool)
-	local char = LocalPlayer.Character
-	if not tool or not char or tool.Parent ~= char then return end
-	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
-	lastM1 = os.clock()
-
-	tool.Enabled = true
-	pcall(tool.Activate, tool)
-
-	local remote = FindAttackRemote(tool)
-	if remote then
-		if remote:IsA("RemoteEvent") then
-			remote:FireServer(combo)
-		elseif remote:IsA("RemoteFunction") then
-			task.spawn(pcall, remote.InvokeServer, remote, combo)
-		end
-	end
-
-	combo = combo % 4 + 1
-end
-
--- ================= ENEMY FINDING & COMBAT =================
+-- ================= ENEMY FINDING, MAGNET & HOVER ATTACK =================
 local function IsAliveEnemy(enemy, now)
+	if not enemy or not enemy.Parent then return false end
 	if (enemyIgnore[enemy] or 0) > now then return false end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
@@ -713,6 +662,61 @@ local function FindEnemy(name, root)
 		end
 	end
 	return best
+end
+
+local function BringEnemies(enemyName, anchorPos, matchPrefix)
+	local folder = workspace:FindFirstChild("Enemies")
+	local grouped = {}
+	if not folder or CONFIG.BringRadius <= 0 then return grouped end
+
+	local now = os.clock()
+	for _, enemy in ipairs(folder:GetChildren()) do
+		if IsAliveEnemy(enemy, now) then
+			local matched = matchPrefix and string.find(enemy.Name, enemyName, 1, true) or (enemy.Name == enemyName)
+			if matched then
+				local eRoot = enemy.HumanoidRootPart
+				if (eRoot.Position - anchorPos).Magnitude <= CONFIG.BringRadius then
+					eRoot.CFrame = CFrame.new(anchorPos)
+					eRoot.AssemblyLinearVelocity = Vector3.zero
+					eRoot.CanCollide = false
+					table.insert(grouped, enemy)
+				end
+			end
+		end
+	end
+	return grouped
+end
+
+local function PerformHoverAttack(tool, groupedEnemies)
+	local char = LocalPlayer.Character
+	if not tool or not char or tool.Parent ~= char then return end
+	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
+	lastM1 = os.clock()
+
+	tool.Enabled = true
+	pcall(tool.Activate, tool)
+
+	-- Chỉ click chuột ảo khi menu đang đóng để không chặn thao tác bấm tab UI
+	local menuClosed = not (Main and Main.Visible)
+	if menuClosed and okVIM and VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+			task.defer(function()
+				pcall(VirtualInputManager.SendMouseButtonEvent, VirtualInputManager, 0, 0, 0, false, game, 1)
+			end)
+		end)
+	end
+
+	local handle = tool:FindFirstChild("Handle")
+	if handle and type(firetouchinterest) == "function" then
+		for _, enemy in ipairs(groupedEnemies) do
+			local eRoot = enemy and enemy:FindFirstChild("HumanoidRootPart")
+			if eRoot then
+				pcall(firetouchinterest, handle, eRoot, 0)
+				pcall(firetouchinterest, handle, eRoot, 1)
+			end
+		end
+	end
 end
 
 local function GetSpawnPosition(name)
@@ -740,7 +744,7 @@ local function Patrol(root, enemyName)
 	patrolTween:Play()
 end
 
-local function EngageTarget(root, target, tool)
+local function EngageTarget(root, target, tool, matchPrefix)
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local now = os.clock()
 
@@ -761,11 +765,15 @@ local function EngageTarget(root, target, tool)
 	end
 
 	local targetRoot = target.HumanoidRootPart
-	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
-	local pos = hitPart.Position - targetRoot.CFrame.LookVector * 3 + Vector3.new(0, 1, 0)
-	root.CFrame = CFrame.lookAt(pos, hitPart.Position)
+	local hoverPos = targetRoot.Position + Vector3.new(0, CONFIG.HoverHeight, 0)
+	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
-	Attack(tool)
+
+	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
+	if #grouped == 0 then
+		table.insert(grouped, target)
+	end
+	PerformHoverAttack(tool, grouped)
 end
 
 local function FarmLevel(root)
@@ -781,7 +789,7 @@ local function FarmLevel(root)
 		return
 	end
 	StopPatrol()
-	EngageTarget(root, target, tool)
+	EngageTarget(root, target, tool, true)
 end
 
 local function FarmBoss(root)
@@ -820,7 +828,7 @@ local function FarmBoss(root)
 	end
 
 	StopPatrol()
-	EngageTarget(root, target, EquipTool())
+	EngageTarget(root, target, EquipTool(), true)
 end
 
 local function KillAura(root)
@@ -850,7 +858,7 @@ local function KillAura(root)
 
 	StopPatrol()
 	currentEnemyName = best.Name
-	EngageTarget(root, best, EquipTool())
+	EngageTarget(root, best, EquipTool(), false)
 end
 
 -- ================= STAT =================
@@ -1227,7 +1235,7 @@ OpenButton.MouseLeave:Connect(function()
 	Tween(openStroke, 0.15, { Color = THEME.Border })
 end)
 
-local Main = Create("Frame", ScreenGui, {
+Main = Create("Frame", ScreenGui, {
 	Size = UDim2.new(0, 560, 0, 400),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
