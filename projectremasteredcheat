@@ -156,7 +156,6 @@ local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
-local Main = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -342,6 +341,7 @@ local function GetPivotPos(obj)
 	return nil
 end
 
+local customTeleSpots = customTeleSpots
 local function GetIslandList()
 	local list = {}
 	local seen = {}
@@ -695,17 +695,6 @@ local function PerformHoverAttack(tool, groupedEnemies)
 
 	tool.Enabled = true
 	pcall(tool.Activate, tool)
-
-	-- Chỉ click chuột ảo khi menu đang đóng để không chặn thao tác bấm tab UI
-	local menuClosed = not (Main and Main.Visible)
-	if menuClosed and okVIM and VirtualInputManager then
-		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
-			task.defer(function()
-				pcall(VirtualInputManager.SendMouseButtonEvent, VirtualInputManager, 0, 0, 0, false, game, 1)
-			end)
-		end)
-	end
 
 	local handle = tool:FindFirstChild("Handle")
 	if handle and type(firetouchinterest) == "function" then
@@ -1096,8 +1085,10 @@ task.spawn(function()
 	end)
 end)
 
+local scriptAlive = true
 -- ================= MAIN LOOP =================
 RunService.Heartbeat:Connect(function()
+	if not scriptAlive then return end
 	local now = os.clock()
 	if now - lastUpdate < CONFIG.UpdateDelay then return end
 	lastUpdate = now
@@ -1153,6 +1144,22 @@ ScreenGui.Name = "AutoFarmMenu"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.DisplayOrder = 40
 ScreenGui.Parent = PlayerGui
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.End then
+		scriptAlive = false
+		CONFIG.AutoFarm = false
+		CONFIG.AutoBoss = false
+		CONFIG.KillAura = false
+		CONFIG.AutoKenFarm = false
+		CONFIG.AutoChest = false
+		CONFIG.AutoBusoFarm = false
+		StopPatrol()
+		StopTeleport()
+		ScreenGui:Destroy()
+		NotifyGui:Destroy()
+	end
+end)
 
 local function Tween(obj, duration, props)
 	local t = TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
@@ -1235,7 +1242,7 @@ OpenButton.MouseLeave:Connect(function()
 	Tween(openStroke, 0.15, { Color = THEME.Border })
 end)
 
-Main = Create("Frame", ScreenGui, {
+local Main = Create("Frame", ScreenGui, {
 	Size = UDim2.new(0, 560, 0, 400),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
@@ -1424,7 +1431,7 @@ local function Page(name)
 	Create("UIListLayout", Body, { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
 
 	pages[name] = { Frame = Body, Button = button, Indicator = indicator }
-	button.Activated:Connect(function() SelectPage(name) end)
+	button.MouseButton1Click:Connect(function() SelectPage(name) end)
 end
 
 local function Section(title)
@@ -1476,7 +1483,7 @@ local function ActionButton(label, accentColor, onClick)
 	btn.MouseLeave:Connect(function()
 		Tween(btn, 0.12, { BackgroundTransparency = 0, BackgroundColor3 = accentColor or THEME.Card })
 	end)
-	if onClick then btn.Activated:Connect(onClick) end
+	if onClick then btn.MouseButton1Click:Connect(onClick) end
 	return btn
 end
 
@@ -1536,7 +1543,7 @@ local function Toggle(label, getter, setter)
 
 	hit.MouseEnter:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.CardHover }) end)
 	hit.MouseLeave:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.Card }) end)
-	hit.Activated:Connect(function()
+	hit.MouseButton1Click:Connect(function()
 		setter(not getter())
 		refresh(true)
 		local on = getter()
@@ -1693,7 +1700,7 @@ local function RefreshQuestList()
 			Text = ("  %s (Lv %d) - %s x%d%s"):format(q.Group, q.LevelReq, q.Enemy, q.Count, unlocked and "" or " [LOCK]"),
 		})
 		AddCorner(button, 5)
-		button.Activated:Connect(function()
+		button.MouseButton1Click:Connect(function()
 			if GetValue("Level", 1) < q.LevelReq then
 				Notify("info", "Level " .. q.LevelReq .. " required", 3)
 				return
@@ -1706,7 +1713,7 @@ local function RefreshQuestList()
 	end
 end
 
-ModeButton.Activated:Connect(function()
+ModeButton.MouseButton1Click:Connect(function()
 	local manual = CONFIG.QuestMode == "Auto"
 	CONFIG.QuestMode = manual and "Manual" or "Auto"
 	CONFIG.ManualQuest = nil
@@ -1734,7 +1741,7 @@ local SelectedWeaponLbl = InputRow("Selected Weapon", CONFIG.SelectedWeapon, "We
 	end
 end, function() return CONFIG.SelectedWeapon end)
 
-WeaponModeBtn.Activated:Connect(function()
+WeaponModeBtn.MouseButton1Click:Connect(function()
 	if CONFIG.WeaponMode == "AutoMelee" then
 		CONFIG.WeaponMode = "AutoSword"
 	elseif CONFIG.WeaponMode == "AutoSword" then
@@ -1769,7 +1776,7 @@ local function RefreshWeaponList()
 			Text = ("  %s%s"):format(tool.Name, tip),
 		})
 		AddCorner(btn, 5)
-		btn.Activated:Connect(function()
+		btn.MouseButton1Click:Connect(function()
 			CONFIG.SelectedWeapon = tool.Name
 			CONFIG.WeaponMode = "Custom"
 			SelectedWeaponLbl.Text = tool.Name
@@ -1817,7 +1824,7 @@ local function RefreshBossList()
 			Text = ("  %s (Lv %d) %s"):format(boss.Enemy, boss.LevelReq, alive and "[ALIVE]" or ""),
 		})
 		AddCorner(btn, 5)
-		btn.Activated:Connect(function()
+		btn.MouseButton1Click:Connect(function()
 			CONFIG.SelectedBoss = boss.Enemy
 			ResetQuest()
 			Notify("boss", "Selected boss: " .. boss.Enemy, 3)
@@ -1967,7 +1974,7 @@ RefreshIslandList = function()
 				Text = ("  %s%s"):format(item.Name, distText),
 			})
 			AddCorner(btn, 5)
-			btn.Activated:Connect(function()
+			btn.MouseButton1Click:Connect(function()
 				TeleportToPosition(item.Position, item.Name)
 			end)
 		end
@@ -2026,7 +2033,7 @@ RefreshIslandList()
 local wasOpenDragged = MakeDraggable(OpenButton, OpenButton)
 MakeDraggable(Header, Main)
 
-OpenButton.Activated:Connect(function()
+OpenButton.MouseButton1Click:Connect(function()
 	if wasOpenDragged() then return end
 	Main.Visible = not Main.Visible
 	if Main.Visible then
@@ -2036,10 +2043,10 @@ OpenButton.Activated:Connect(function()
 		if QuestScroll.Visible then RefreshQuestList() end
 	end
 end)
-Close.Activated:Connect(function() Main.Visible = false end)
+Close.MouseButton1Click:Connect(function() Main.Visible = false end)
 
 task.spawn(function()
-	while ScreenGui.Parent do
+	while ScreenGui.Parent and scriptAlive do
 		StatLevel.Text = tostring(GetValue("Level", 1))
 		StatBeli.Text = "$" .. Fmt(GetBeli())
 		StatQuest.Text = currentQuestName or "None"
