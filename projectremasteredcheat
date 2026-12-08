@@ -46,8 +46,8 @@ local DEFAULT_CONFIG = {
 	SelectedWeapon = "Combat",
 	HoverHeight = 7.5,
 	BringRadius = 40,
-	UpdateDelay = 0.05,
-	M1Cooldown = 0.12,
+	UpdateDelay = 0.08,
+	M1Cooldown = 0.14,
 	PatrolSpeed = 0.5,
 	-- Stat
 	AutoStats = false,
@@ -156,6 +156,9 @@ local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
+local cachedAttackRemotes = {}
+local Main, OpenButton = nil, nil
+local scriptAlive = true
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -341,7 +344,6 @@ local function GetPivotPos(obj)
 	return nil
 end
 
-local customTeleSpots = customTeleSpots
 local function GetIslandList()
 	local list = {}
 	local seen = {}
@@ -543,7 +545,7 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION & NEW COMBAT =================
+-- ================= WEAPON SELECTION & NO-CLICK M1 COMBAT =================
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
 
@@ -636,7 +638,38 @@ local function EquipTool()
 	return nil
 end
 
--- ================= ENEMY FINDING, MAGNET & HOVER ATTACK =================
+local function GetAttackRemotesForTool(tool)
+	if not tool then return {} end
+	local cached = cachedAttackRemotes[tool.Name]
+	if cached then return cached end
+
+	local found = {}
+	local function scan(container)
+		if not container then return end
+		for _, d in ipairs(container:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+				local n = string.lower(d.Name)
+				if string.find(n, "attack", 1, true)
+					or string.find(n, "combat", 1, true)
+					or string.find(n, "swing", 1, true)
+					or string.find(n, "slash", 1, true)
+					or string.find(n, "punch", 1, true)
+					or string.find(n, "hit", 1, true)
+					or string.find(n, "m1", 1, true)
+				then
+					table.insert(found, d)
+				end
+			end
+		end
+	end
+
+	scan(tool)
+	scan(Remotes)
+	cachedAttackRemotes[tool.Name] = found
+	return found
+end
+
+-- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
 local function IsAliveEnemy(enemy, now)
 	if not enemy or not enemy.Parent then return false end
 	if (enemyIgnore[enemy] or 0) > now then return false end
@@ -687,14 +720,26 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 	return grouped
 end
 
-local function PerformHoverAttack(tool, groupedEnemies)
+-- Cách M1 không dùng click chuột: kích hoạt trực tiếp Tool + gọi Remote đánh (nếu có) + chạm hitbox Handle
+local function PerformNoClickM1(tool, groupedEnemies)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
+	tool.Enabled = false
 	tool.Enabled = true
 	pcall(tool.Activate, tool)
+
+	local remotes = GetAttackRemotesForTool(tool)
+	for _, r in ipairs(remotes) do
+		if r:IsA("RemoteEvent") then
+			pcall(r.FireServer, r, groupedEnemies)
+			pcall(r.FireServer, r, tool)
+		elseif r:IsA("RemoteFunction") then
+			pcall(r.InvokeServer, r, groupedEnemies)
+		end
+	end
 
 	local handle = tool:FindFirstChild("Handle")
 	if handle and type(firetouchinterest) == "function" then
@@ -762,7 +807,7 @@ local function EngageTarget(root, target, tool, matchPrefix)
 	if #grouped == 0 then
 		table.insert(grouped, target)
 	end
-	PerformHoverAttack(tool, grouped)
+	PerformNoClickM1(tool, grouped)
 end
 
 local function FarmLevel(root)
@@ -1085,7 +1130,6 @@ task.spawn(function()
 	end)
 end)
 
-local scriptAlive = true
 -- ================= MAIN LOOP =================
 RunService.Heartbeat:Connect(function()
 	if not scriptAlive then return end
@@ -1212,7 +1256,7 @@ local function MakeDraggable(handle, target)
 	return function() return dragged end
 end
 
-local OpenButton = Create("TextButton", ScreenGui, {
+OpenButton = Create("TextButton", ScreenGui, {
 	Size = UDim2.fromOffset(44, 44),
 	Position = UDim2.fromOffset(20, 100),
 	Text = "NA",
@@ -1242,7 +1286,7 @@ OpenButton.MouseLeave:Connect(function()
 	Tween(openStroke, 0.15, { Color = THEME.Border })
 end)
 
-local Main = Create("Frame", ScreenGui, {
+Main = Create("Frame", ScreenGui, {
 	Size = UDim2.new(0, 560, 0, 400),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
