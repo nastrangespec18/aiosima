@@ -44,7 +44,7 @@ local DEFAULT_CONFIG = {
 	-- Weapon & Combat
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
-	HoverHeight = 7.5,
+	HoverHeight = 10,
 	BringRadius = 40,
 	UpdateDelay = 0.08,
 	M1Cooldown = 0.14,
@@ -799,7 +799,8 @@ local function EngageTarget(root, target, tool, matchPrefix)
 	end
 
 	local targetRoot = target.HumanoidRootPart
-	local hoverPos = targetRoot.Position + Vector3.new(0, CONFIG.HoverHeight, 0)
+	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
+	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
@@ -1715,6 +1716,17 @@ ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	ResetQuest()
 	if not on then StopPatrol() end
 end)
+
+InputRow("NPC Distance (studs)", tostring(CONFIG.HoverHeight), "1 - 20", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 1 and n <= 20 then
+		CONFIG.HoverHeight = math.floor(n * 100) / 100
+		Notify("farm", "NPC distance: " .. tostring(CONFIG.HoverHeight) .. " studs", 2.5)
+	else
+		Notify("info", "Distance must be between 1 and 20 studs", 2.5)
+	end
+	box.Text = tostring(CONFIG.HoverHeight)
+end, function() return tostring(CONFIG.HoverHeight) end)
 
 local ModeButton = ActionButton(
 	CONFIG.QuestMode == "Manual" and (CONFIG.ManualQuest and ("Quest Mode: MANUAL (" .. CONFIG.ManualQuest.Group .. ")") or "Quest Mode: MANUAL (choose below)") or "Quest Mode: AUTO (best quest)",
