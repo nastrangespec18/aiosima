@@ -29,13 +29,6 @@ local CODES = {
 	"PROJECT_REMASTERED", "SORRYFORERROR", "SORRYFORERROR2",
 }
 local MASTERY_SKILL_KEYS = { "Z", "X", "C", "V", "F" }
-local KEY_TO_ENUM = {
-	Z = Enum.KeyCode.Z,
-	X = Enum.KeyCode.X,
-	C = Enum.KeyCode.C,
-	V = Enum.KeyCode.V,
-	F = Enum.KeyCode.F,
-}
 
 local STATS = {
 	{ Key = "Melee", Label = "Melee" },
@@ -192,8 +185,8 @@ local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "Bu
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
-local lastSkillScan = 0
-local SKILL_SCAN_INTERVAL = 3.0
+local lastMasteryCheck = 0
+local MASTERY_CHECK_INTERVAL = 0.45
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
@@ -206,12 +199,6 @@ local skillNextUse = setmetatable({}, { __mode = "k" })
 local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
 local connections = {}
-
--- Aim hook state (chỉ hướng điểm aim/camera/remote vào NPC, không quay cả người character)
-local aimTargetPart = nil
-local aimHookInstalled = false
-local originalNamecall = nil
-local originalIndex = nil
 
 local function TrackConnection(conn)
 	if conn then
@@ -398,118 +385,17 @@ local function ResetQuest()
 	currentQuestKey, startedQuestKey = nil, nil
 end
 
-local function ClearAimTarget()
-	aimTargetPart = nil
-end
-
-local function SetAimTarget(targetModel)
-	if targetModel and targetModel.Parent then
-		aimTargetPart = targetModel:FindFirstChild("HumanoidRootPart") or targetModel:FindFirstChildWhichIsA("BasePart")
-	else
-		aimTargetPart = nil
-	end
-end
-
 local function StopAutoFarmState(disableMastery)
 	CONFIG.AutoFarm = false
 	if disableMastery then
 		CONFIG.AutoMastery = false
 	end
 	masterySkillsBusy = false
-	ClearAimTarget()
 	currentEnemyName = nil
 	ResetQuest()
 	StopPatrol()
 	StopTeleport()
 end
-
--- ================= AIM REDIRECT (CHỈ HƯỚNG AIM VÀO NPC, KHÔNG XOAY CẢ NGƯỜI PLAYER) =================
-local function InstallAimRedirectHook()
-	if aimHookInstalled or type(hookmetamethod) ~= "function" then return end
-	local ok, err = pcall(function()
-		local mt = getrawmetatable(game)
-		if not mt then return end
-		local oldNamecall = mt.__namecall
-		local oldIndex = mt.__index
-		if type(oldNamecall) ~= "function" or type(oldIndex) ~= "function" then return end
-		if type(setreadonly) == "function" then
-			setreadonly(mt, false)
-		end
-
-		originalNamecall = oldNamecall
-		originalIndex = oldIndex
-
-		mt.__index = newcclosure(function(self, idx)
-			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
-				local mouse = LocalPlayer:GetMouse()
-				if self == mouse then
-					if idx == "Hit" then
-						return aimTargetPart.CFrame
-					elseif idx == "Target" then
-						return aimTargetPart
-					elseif idx == "UnitRay" then
-						local origin = workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position or aimTargetPart.Position
-						local dir = aimTargetPart.Position - origin
-						if dir.Magnitude > 0.001 then
-							return Ray.new(origin, dir.Unit)
-						end
-					end
-				end
-			end
-			return oldIndex(self, idx)
-		end)
-
-		mt.__namecall = newcclosure(function(self, ...)
-			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
-				local method = getnamecallmethod()
-				if method == "FireServer" or method == "InvokeServer" then
-					local args = { ... }
-					local changed = false
-					local aimPos = aimTargetPart.Position
-					local aimCF = aimTargetPart.CFrame
-					local char = LocalPlayer.Character
-					local root = char and char:FindFirstChild("HumanoidRootPart")
-					local origin = root and root.Position or aimPos
-					local lookDir = (aimPos - origin).Magnitude > 0.001 and (aimPos - origin).Unit or Vector3.new(0, 0, -1)
-
-					for i, arg in ipairs(args) do
-						if typeof(arg) == "Vector3" then
-							-- Nếu vector có độ dài ~1 (hướng nhìn) thì đổi thành lookDir, còn lại là tọa độ điểm aim
-							if math.abs(arg.Magnitude - 1) < 0.08 then
-								args[i] = lookDir
-								changed = true
-							elseif i > 1 then
-								args[i] = aimPos
-								changed = true
-							end
-						elseif typeof(arg) == "CFrame" and i > 1 then
-							args[i] = CFrame.lookAt(aimPos, aimPos + lookDir)
-							changed = true
-						elseif typeof(arg) == "Instance" and arg:IsA("BasePart") and arg.Name ~= "HumanoidRootPart" then
-							args[i] = aimTargetPart
-							changed = true
-						end
-					end
-
-					if changed then
-						return oldNamecall(self, table.unpack(args))
-					end
-				end
-			end
-			return oldNamecall(self, ...)
-		end)
-
-		if type(setreadonly) == "function" then
-			setreadonly(mt, true)
-		end
-		aimHookInstalled = true
-	end)
-	if not ok then
-		aimHookInstalled = false
-	end
-end
-
-InstallAimRedirectHook()
 
 -- ================= REDEEM CODES =================
 local function RedeemCodes()
@@ -927,7 +813,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= MASTERY SKILLS (KEY PRESS + 3S SCAN + AIM ONLY) =================
+-- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE) =================
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
 	if cached then return cached end
@@ -939,134 +825,123 @@ local function GetToolSkillConfig(tool)
 	return config
 end
 
-local function IsKeySkillUsable(tool, key, data, allowedMap)
+local function GetSkillRemote(tool, data)
+	local remote = data.Remote or tool:FindFirstChild("RemoteEvent")
+	if remote and remote:IsA("RemoteEvent") then return remote end
+	return nil
+end
+
+local function IsMasterySkillReady(tool, key, data, allowedMap)
 	if type(data) ~= "table" then return false end
 	local upperKey = string.upper(tostring(key))
-	if not KEY_TO_ENUM[upperKey] then return false end
 	if not (allowedMap and allowedMap[upperKey]) then return false end
-
+	if not GetSkillRemote(tool, data) then return false end
 	local own = skillNextUse[tool]
 	if own and (own[upperKey] or 0) > os.clock() then return false end
-
 	local cd = tool:GetAttribute("Cooldown_" .. key) or tool:GetAttribute("Cooldown_" .. upperKey)
 	if cd and tick() < cd then return false end
-
-	local onCdAttr = tool:GetAttribute("OnCooldown_" .. key) or tool:GetAttribute("OnCooldown_" .. upperKey)
-	if onCdAttr == true then return false end
-
 	local mastery = tool:FindFirstChild("Mastery")
 	if mastery and mastery.Value < (data.RequiredMastery or 0) then return false end
-
 	local energy = LocalPlayer:FindFirstChild("Energy")
 	if energy and energy.Value < (data.EnergyCost or 0) then return false end
-
 	return true
 end
 
-local function ScanUsableMasterySkills(tool, allowedMap)
-	local config = GetToolSkillConfig(tool)
-	local usable = {}
-	local seen = {}
-
-	if config and type(config.Skills) == "table" then
-		for _, key in ipairs(config.SkillOrder or {}) do
-			local u = string.upper(tostring(key))
-			if config.Skills[key] and not seen[u] then
-				seen[u] = true
-				if IsKeySkillUsable(tool, u, config.Skills[key], allowedMap) then
-					table.insert(usable, { Key = u, Data = config.Skills[key] })
-				end
-			end
-		end
-	end
-
-	for _, u in ipairs(MASTERY_SKILL_KEYS) do
-		if not seen[u] then
+local function GetReadyMasterySkills(tool, config, allowedMap)
+	local order, seen = {}, {}
+	for _, key in ipairs(config.SkillOrder or {}) do
+		local u = string.upper(tostring(key))
+		if config.Skills[key] and not seen[u] then
 			seen[u] = true
-			local skillData = config and config.Skills and config.Skills[u]
-			if skillData == nil or IsKeySkillUsable(tool, u, skillData, allowedMap) then
-				if allowedMap and allowedMap[u] then
-					table.insert(usable, { Key = u, Data = skillData })
-				end
-			end
+			table.insert(order, key)
 		end
 	end
-
-	return usable
+	for _, key in ipairs(MASTERY_SKILL_KEYS) do
+		if config.Skills[key] and not seen[key] then
+			seen[key] = true
+			table.insert(order, key)
+		end
+	end
+	local ready = {}
+	for _, key in ipairs(order) do
+		if IsMasterySkillReady(tool, key, config.Skills[key], allowedMap) then
+			table.insert(ready, key)
+		end
+	end
+	return ready
 end
 
-local function AimAtTargetOnly(targetModel)
-	SetAimTarget(targetModel)
-	local targetRoot = targetModel and (targetModel:FindFirstChild("HumanoidRootPart") or targetModel:FindFirstChildWhichIsA("BasePart"))
-	if not targetRoot then return end
-
+local function GetAimVector(root, char, targetRoot)
+	local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+	local handPos = hand and hand.Position or root.Position
 	local aimPos = targetRoot.Position
-	local char = LocalPlayer.Character
-	local mouse = LocalPlayer:GetMouse()
-	if mouse then
-		pcall(function()
-			if char then mouse.TargetFilter = char end
-			mouse.Hit = CFrame.new(aimPos)
-		end)
-	end
-
-	local cam = workspace.CurrentCamera
-	if cam then
-		pcall(function()
-			cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimPos)
-		end)
-	end
+	local dir = aimPos - handPos
+	if dir.Magnitude < 0.01 then dir = root.CFrame.LookVector end
+	return dir.Unit, handPos, aimPos
 end
 
-local function PressSkillKey(tool, key, skillData, targetModel)
-	local keyCode = KEY_TO_ENUM[key]
-	if not keyCode then return end
+local function FireMasterySkill(tool, key, data, targetModel)
+	local remote = GetSkillRemote(tool, data)
+	local root, char = GetRoot()
+	local targetRoot = targetModel and targetModel:FindFirstChild("HumanoidRootPart")
+	if not remote or not root or not targetRoot then return end
 
-	AimAtTargetOnly(targetModel)
+	local id = data.Identifier or key
+	local sendLook = data.SendLook == true or data.SendMouse == true
+	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
+	root.CFrame = CFrame.lookAt(root.Position, aimPos)
+	root.AssemblyLinearVelocity = Vector3.zero
 
-	local sent = false
-	if VirtualInputManager then
+	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.5)
+	if data.Holdable then
+		local mode = data.RemoteMode or "Release"
+		local holdTime = math.min(0.22, tonumber(data.MaxHoldTime) or 0.22)
+		if mode == "Start" or mode == "Both" then
+			pcall(function()
+				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
+			end)
+		end
+		local started = os.clock()
+		while os.clock() - started < holdTime do
+			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
+			local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
+			look, handPos, aimPos = GetAimVector(root, char, targetRoot)
+			root.CFrame = CFrame.lookAt(root.Position, aimPos)
+			if sendLook then
+				pcall(remote.FireServer, remote, id, "update", look)
+			end
+			task.wait(0.1)
+		end
+		look, handPos = GetAimVector(root, char, targetRoot)
 		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+			if data.UseCancelHold then
+				remote:FireServer("CancelHold", sendLook and look or nil)
+			elseif mode == "Release" or mode == "Both" then
+				if sendLook then remote:FireServer(id, false, look, handPos) else remote:FireServer(id, false, nil, handPos) end
+			end
 		end)
-		sent = true
-	end
-
-	local holdTime = 0.08
-	if type(skillData) == "table" and skillData.Holdable then
-		holdTime = math.clamp(tonumber(skillData.MaxHoldTime) or 0.18, 0.08, 0.25)
-	end
-
-	local started = os.clock()
-	while os.clock() - started < holdTime do
-		if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
-		local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
-		if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
-		AimAtTargetOnly(targetModel)
-		task.wait(0.08)
-	end
-
-	if VirtualInputManager and sent then
+	else
 		pcall(function()
-			VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+			if sendLook then remote:FireServer(id, look, handPos) else remote:FireServer(id, nil, handPos) end
 		end)
 	end
 
-	local cdDuration = 1.4
-	if type(skillData) == "table" then
-		cdDuration = math.max(tonumber(skillData.Cooldown) or 1.4, 1.0)
-	end
+	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
-	skillNextUse[tool][key] = os.clock() + cdDuration
+	skillNextUse[tool][upperKey] = os.clock() + actionTime + math.max(tonumber(data.Cooldown) or 1.2, 1.0)
+	task.wait(actionTime)
 end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
-	if os.clock() - lastSkillScan < SKILL_SCAN_INTERVAL then return end
-	lastSkillScan = os.clock()
+	if os.clock() - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
+	lastMasteryCheck = os.clock()
 
-	local usable = ScanUsableMasterySkills(tool, allowedMap)
-	if #usable == 0 then return end
+	local config = GetToolSkillConfig(tool)
+	if not config then return end
+	local ready = GetReadyMasterySkills(tool, config, allowedMap)
+	if #ready == 0 then return end
 
 	masterySkillsBusy = true
 	task.spawn(function()
@@ -1074,19 +949,17 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 			local char = LocalPlayer.Character
 			if char and tool.Parent ~= char then
 				EquipSpecificTool(tool)
-				task.wait(0.06)
+				task.wait(0.05)
 			end
-			for _, item in ipairs(usable) do
+			for _, key in ipairs(ready) do
 				if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
 				local hum = targetModel:FindFirstChildOfClass("Humanoid")
 				if not targetModel.Parent or not hum or hum.Health <= 0 then break end
 				if tool.Parent == LocalPlayer.Character then
-					PressSkillKey(tool, item.Key, item.Data, targetModel)
-					task.wait(0.12)
+					FireMasterySkill(tool, key, config.Skills[key], targetModel)
 				end
 			end
 		end)
-		ClearAimTarget()
 		masterySkillsBusy = false
 	end)
 end
@@ -1099,14 +972,21 @@ local function PerformGunAimM1(tool, target)
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
-	AimAtTargetOnly(target)
-	local look, handPos, aimPos = (function()
-		local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
-		local hPos = hand and hand.Position or root.Position
-		local dir = targetRoot.Position - hPos
-		if dir.Magnitude < 0.01 then dir = Vector3.new(0, 0, -1) end
-		return dir.Unit, hPos, targetRoot.Position
-	end)()
+	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
+	root.CFrame = CFrame.lookAt(root.Position, aimPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+
+	local mouse = LocalPlayer:GetMouse()
+	if mouse then
+		pcall(function()
+			mouse.TargetFilter = char
+		end)
+	end
+
+	local cam = workspace.CurrentCamera
+	if cam then
+		cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimPos)
+	end
 
 	tool.Enabled = false
 	tool.Enabled = true
@@ -1243,8 +1123,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
-	-- Giữ vị trí hover/đứng của người chơi mà không ép quay cả thân người character vào NPC
-	root.CFrame = CFrame.new(hoverPos)
+	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
 	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
@@ -1262,7 +1141,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if fruitTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(fruitTool)
 					end
-					AimAtTargetOnly(target)
+					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
 				else
@@ -1274,7 +1153,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if gunTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(gunTool)
 					end
-					AimAtTargetOnly(target)
+					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
 					if not masterySkillsBusy then
 						PerformGunAimM1(gunTool, target)
@@ -1287,9 +1166,6 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 		end
 	end
 
-	if not masterySkillsBusy then
-		ClearAimTarget()
-	end
 	local activeTool = tool or EquipTool()
 	PerformNoClickM1(activeTool, grouped)
 end
@@ -1304,7 +1180,6 @@ local function FarmLevel(root)
 
 	local target = FindEnemy(quest.Enemy, root)
 	if not target then
-		ClearAimTarget()
 		Patrol(root, quest.Enemy)
 		return
 	end
@@ -1334,7 +1209,6 @@ local function FarmBoss(root)
 
 	local target = FindEnemy(CONFIG.SelectedBoss, root)
 	if not target then
-		ClearAimTarget()
 		local spawnPos = GetSpawnPosition(CONFIG.SelectedBoss)
 		if spawnPos then
 			StopPatrol()
@@ -1370,7 +1244,6 @@ local function KillAura(root)
 	end
 
 	if not best then
-		ClearAimTarget()
 		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for nearby mobs", 3)
 		return
 	end
@@ -1584,7 +1457,6 @@ TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	if not scriptAlive then return end
 	killAuraOrigin = nil
 	masterySkillsBusy = false
-	ClearAimTarget()
 	startedQuestKey = nil
 	StopTeleport()
 	Notify("info", "Character respawned", 2)
@@ -1629,7 +1501,6 @@ TrackConnection(RunService.Heartbeat:Connect(function()
 	if CONFIG.AutoFarm then
 		FarmLevel(root)
 	else
-		ClearAimTarget()
 		StopPatrol()
 	end
 end))
@@ -1671,7 +1542,6 @@ local function CleanupScript()
 	CONFIG.AutoChest = false
 	CONFIG.AutoCodes = false
 	masterySkillsBusy = false
-	ClearAimTarget()
 	StopPatrol()
 	StopTeleport()
 	for _, conn in ipairs(connections) do
