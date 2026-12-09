@@ -54,6 +54,7 @@ local DEFAULT_CONFIG = {
 	MasteryType = "Fruit", -- "Fruit" | "Gun"
 	MasteryHpPercent = 15,
 	FruitSkills = { Z = true, X = true, C = true, V = true, F = false },
+	FruitHeavyRemote = false,
 	GunSkills = { Z = true, X = true, C = false, V = false, F = false },
 	-- Weapon & Combat
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
@@ -815,7 +816,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE) =================
+-- ================= MASTERY SKILLS & GUN AIM M1 (ALTERNATIVE LOW-FPS APPROACH) =================
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
 	if cached then return cached end
@@ -884,6 +885,15 @@ end
 
 local function FireMasterySkill(tool, key, data, targetModel)
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
+	local isFruit = IsFruitTool(tool)
+	if isFruit and not CONFIG.FruitHeavyRemote then
+		-- Cách tiếp cận nhẹ FPS: không kích hoạt remote skill fruit gây nặng VFX/render,
+		-- chỉ nghỉ nhịp dài để giảm tải khung hình.
+		lastSkillFiredAt = os.clock()
+		task.wait(0.25)
+		return
+	end
+
 	local remote = GetSkillRemote(tool, data)
 	local root, char = GetRoot()
 	local targetRoot = targetModel and targetModel:FindFirstChild("HumanoidRootPart")
@@ -891,10 +901,8 @@ local function FireMasterySkill(tool, key, data, targetModel)
 
 	local id = data.Identifier or key
 	local sendLook = data.SendLook == true or data.SendMouse == true
-	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
-	root.AssemblyLinearVelocity = Vector3.zero
+	local look, handPos = GetAimVector(root, char, targetRoot)
 
-	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.12, 0.1, 0.25)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
 		if mode == "Start" or mode == "Both" then
@@ -902,7 +910,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
 			end)
 		end
-		task.wait(0.06)
+		task.wait(0.05)
 		if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive then
 			pcall(function()
 				if data.UseCancelHold then
@@ -920,17 +928,17 @@ local function FireMasterySkill(tool, key, data, targetModel)
 
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
-	skillNextUse[tool][upperKey] = os.clock() + math.max(tonumber(data.Cooldown) or 1.5, 1.5)
+	skillNextUse[tool][upperKey] = os.clock() + math.max(tonumber(data.Cooldown) or 2.5, 2.5)
 	lastSkillFiredAt = os.clock()
-	task.wait(actionTime)
+	task.wait(0.15)
 end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local now = os.clock()
-	if now - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
-	if now - lastSkillFiredAt < SKILL_PACING_GAP then return end
+	if now - lastMasteryCheck < 4.5 then return end
+	if now - lastSkillFiredAt < 4.5 then return end
 	lastMasteryCheck = now
 
 	local config = GetToolSkillConfig(tool)
@@ -955,51 +963,6 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 		end)
 		masterySkillsBusy = false
 	end)
-end
-
-local function PerformGunAimM1(tool, target)
-	local root, char = GetRoot()
-	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-	if not tool or not root or not char or not targetRoot then return end
-	if tool.Parent ~= char then return end
-	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
-	lastM1 = os.clock()
-
-	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
-	root.CFrame = CFrame.lookAt(root.Position, aimPos)
-	root.AssemblyLinearVelocity = Vector3.zero
-
-	local mouse = LocalPlayer:GetMouse()
-	if mouse then
-		pcall(function()
-			mouse.TargetFilter = char
-		end)
-	end
-
-	local cam = workspace.CurrentCamera
-	if cam then
-		cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimPos)
-	end
-
-	tool.Enabled = false
-	tool.Enabled = true
-	pcall(tool.Activate, tool)
-
-	local remoteEvent = tool:FindFirstChildOfClass("RemoteEvent")
-	if remoteEvent then
-		pcall(remoteEvent.FireServer, remoteEvent, aimPos, targetRoot)
-		pcall(remoteEvent.FireServer, remoteEvent, look, handPos)
-	end
-
-	local remotes = GetAttackRemotesForTool(tool)
-	for _, r in ipairs(remotes) do
-		if r:IsA("RemoteEvent") then
-			pcall(r.FireServer, r, aimPos, targetRoot)
-			pcall(r.FireServer, r, { target })
-		elseif r:IsA("RemoteFunction") then
-			pcall(r.InvokeServer, r, aimPos, targetRoot)
-		end
-	end
 end
 
 -- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
@@ -1135,7 +1098,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if fruitTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(fruitTool)
 					end
-					if not masterySkillsBusy then
+					if CONFIG.FruitHeavyRemote and not masterySkillsBusy then
 						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
@@ -2460,6 +2423,7 @@ ActionButton("Refresh Island List", nil, RefreshIslandList)
 -- ================= TAB 5: SETTING =================
 Page("Setting")
 Section("Fruit Mastery Skills")
+ConfigToggle("Fruit Remote VFX (Heavy)", "FruitHeavyRemote")
 for _, key in ipairs(MASTERY_SKILL_KEYS) do
 	Toggle("Fruit Skill [" .. key .. "]",
 		function() return CONFIG.FruitSkills[key] == true end,
