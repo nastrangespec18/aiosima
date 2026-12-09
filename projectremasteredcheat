@@ -186,7 +186,7 @@ local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local lastMasteryCheck = 0
-local MASTERY_CHECK_INTERVAL = 0.45
+local MASTERY_CHECK_INTERVAL = 1.1
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
@@ -881,6 +881,7 @@ local function GetAimVector(root, char, targetRoot)
 end
 
 local function FireMasterySkill(tool, key, data, targetModel)
+	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local remote = GetSkillRemote(tool, data)
 	local root, char = GetRoot()
 	local targetRoot = targetModel and targetModel:FindFirstChild("HumanoidRootPart")
@@ -892,10 +893,10 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	root.CFrame = CFrame.lookAt(root.Position, aimPos)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.5)
+	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.35)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
-		local holdTime = math.min(0.22, tonumber(data.MaxHoldTime) or 0.22)
+		local holdTime = math.min(0.14, tonumber(data.MaxHoldTime) or 0.14)
 		if mode == "Start" or mode == "Both" then
 			pcall(function()
 				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
@@ -906,12 +907,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
 			local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
 			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
-			look, handPos, aimPos = GetAimVector(root, char, targetRoot)
-			root.CFrame = CFrame.lookAt(root.Position, aimPos)
-			if sendLook then
-				pcall(remote.FireServer, remote, id, "update", look)
-			end
-			task.wait(0.1)
+			task.wait(0.07)
 		end
 		look, handPos = GetAimVector(root, char, targetRoot)
 		pcall(function()
@@ -935,6 +931,7 @@ end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
+	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	if os.clock() - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
 	lastMasteryCheck = os.clock()
 
@@ -946,6 +943,7 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	masterySkillsBusy = true
 	task.spawn(function()
 		pcall(function()
+			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 			local char = LocalPlayer.Character
 			if char and tool.Parent ~= char then
 				EquipSpecificTool(tool)
@@ -953,8 +951,8 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 			end
 			for _, key in ipairs(ready) do
 				if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
-				local hum = targetModel:FindFirstChildOfClass("Humanoid")
-				if not targetModel.Parent or not hum or hum.Health <= 0 then break end
+				local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+				if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
 				if tool.Parent == LocalPlayer.Character then
 					FireMasterySkill(tool, key, config.Skills[key], targetModel)
 				end
@@ -1119,6 +1117,7 @@ local function Patrol(root, enemyName)
 end
 
 local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
+	if not CONFIG.AutoFarm and not CONFIG.AutoBoss and not CONFIG.KillAura then return end
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
@@ -1141,7 +1140,9 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if fruitTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(fruitTool)
 					end
-					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					if not masterySkillsBusy then
+						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
 				else
@@ -1166,6 +1167,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 		end
 	end
 
+	if masterySkillsBusy then return end
 	local activeTool = tool or EquipTool()
 	PerformNoClickM1(activeTool, grouped)
 end
@@ -1177,6 +1179,7 @@ local function FarmLevel(root)
 	StartQuest(quest)
 	if not CONFIG.AutoFarm then return end
 	local tool = EquipTool()
+	if not CONFIG.AutoFarm then return end
 
 	local target = FindEnemy(quest.Enemy, root)
 	if not target then
@@ -1188,6 +1191,7 @@ local function FarmLevel(root)
 end
 
 local function FarmBoss(root)
+	if not CONFIG.AutoBoss then return end
 	if not CONFIG.SelectedBoss then
 		NotifyEvery("noboss_sel", 15, "boss", "Select a boss in Autofarm -> Boss Farm", 3)
 		return
@@ -1226,6 +1230,7 @@ local function FarmBoss(root)
 end
 
 local function KillAura(root)
+	if not CONFIG.KillAura then return end
 	if not killAuraOrigin then killAuraOrigin = root.Position end
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return end
@@ -1952,7 +1957,7 @@ local function Toggle(label, getter, setter, silentGuard)
 
 	hit.MouseEnter:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.CardHover }) end)
 	hit.MouseLeave:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.Card }) end)
-	hit.MouseButton1Click:Connect(function()
+	local function handleActivate()
 		local prev = getter()
 		setter(not prev)
 		local nowOn = getter()
@@ -1960,7 +1965,9 @@ local function Toggle(label, getter, setter, silentGuard)
 		if not (silentGuard and prev == nowOn) then
 			Notify(nowOn and "on" or "off", cleanLabel, 2)
 		end
-	end)
+	end
+	hit.MouseButton1Click:Connect(handleActivate)
+	hit.TouchTap:Connect(handleActivate)
 	refresh(false)
 	table.insert(uiRefreshers, function() refresh(true) end)
 	return card, refresh
