@@ -9,6 +9,12 @@ local okVU, VirtualUser = pcall(function()
 	return game:GetService("VirtualUser")
 end)
 
+-- ================= SINGLETON / CLEANUP GUARD (MOBILE RE-EXECUTE SAFE) =================
+local ENV = (type(getgenv) == "function" and getgenv()) or shared
+if type(ENV._NACheatCleanup) == "function" then
+	pcall(ENV._NACheatCleanup)
+end
+
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
@@ -125,9 +131,15 @@ local function SaveConfig()
 end
 
 local loadedFromDisk = LoadConfig()
-if CONFIG.AutoMastery and not CONFIG.AutoFarm then
-	CONFIG.AutoMastery = false
-end
+
+-- Luôn reset các trạng thái Auto Farm khi mới execute để tránh kẹt trạng thái cũ trên mobile
+CONFIG.AutoFarm = false
+CONFIG.AutoMastery = false
+CONFIG.AutoBoss = false
+CONFIG.KillAura = false
+CONFIG.AutoKenFarm = false
+CONFIG.AutoChest = false
+CONFIG.AutoCodes = false
 
 local MELEE_NAMES = {
 	"Godhuman", "Sanguine Art", "Dragon Talon", "Electric Claw", "Sharkman Karate",
@@ -173,6 +185,8 @@ local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "Bu
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
+local lastMasteryCheck = 0
+local MASTERY_CHECK_INTERVAL = 0.45
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
@@ -182,8 +196,16 @@ local codesRunning = false
 local masterySkillsBusy = false
 local skillConfigCache = setmetatable({}, { __mode = "k" })
 local skillNextUse = setmetatable({}, { __mode = "k" })
-local Main, OpenButton = nil, nil
+local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
+local connections = {}
+
+local function TrackConnection(conn)
+	if conn then
+		table.insert(connections, conn)
+	end
+	return conn
+end
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -208,7 +230,7 @@ local STYLES = {
 local oldNotify = PlayerGui:FindFirstChild("AutoFarmNotify")
 if oldNotify then oldNotify:Destroy() end
 
-local NotifyGui = Instance.new("ScreenGui")
+NotifyGui = Instance.new("ScreenGui")
 NotifyGui.Name = "AutoFarmNotify"
 NotifyGui.ResetOnSpawn = false
 NotifyGui.DisplayOrder = 50
@@ -229,6 +251,7 @@ holderLayout.Parent = Holder
 
 local notifyOrder = 0
 local function Notify(kind, message, duration)
+	if not scriptAlive then return end
 	if not CONFIG.Notifications and kind ~= "warn" then return end
 	local style = STYLES[kind] or STYLES.info
 	duration = duration or 3.5
@@ -292,11 +315,11 @@ local function Notify(kind, message, duration)
 	TweenService:Create(card, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Position = UDim2.fromScale(0, 0) }):Play()
 	TweenService:Create(bar, TweenInfo.new(duration, Enum.EasingStyle.Linear), { Size = UDim2.new(0, 0, 0, 2) }):Play()
 	task.delay(duration, function()
-		if not card.Parent then return end
+		if not card.Parent or not scriptAlive then return end
 		local out = TweenService:Create(card, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Position = UDim2.fromScale(1.15, 0) })
 		out:Play()
 		out.Completed:Wait()
-		slot:Destroy()
+		if slot.Parent then slot:Destroy() end
 	end)
 end
 
@@ -346,16 +369,32 @@ end
 
 local function StopPatrol()
 	if patrolTween then
-		patrolTween:Cancel()
+		pcall(function() patrolTween:Cancel() end)
 		patrolTween = nil
 	end
 end
 
 local function StopTeleport()
 	if teleTween then
-		teleTween:Cancel()
+		pcall(function() teleTween:Cancel() end)
 		teleTween = nil
 	end
+end
+
+local function ResetQuest()
+	currentQuestKey, startedQuestKey = nil, nil
+end
+
+local function StopAutoFarmState(disableMastery)
+	CONFIG.AutoFarm = false
+	if disableMastery then
+		CONFIG.AutoMastery = false
+	end
+	masterySkillsBusy = false
+	currentEnemyName = nil
+	ResetQuest()
+	StopPatrol()
+	StopTeleport()
 end
 
 -- ================= REDEEM CODES =================
@@ -501,11 +540,16 @@ local function TeleportToPosition(targetPos, label)
 		if hum then hum.PlatformStand = false end
 		teleTween:Play()
 		task.spawn(function()
-			teleTween.Completed:Wait()
+			local currentTween = teleTween
+			if currentTween then
+				currentTween.Completed:Wait()
+			end
 			if root and root.Parent then
 				root.AssemblyLinearVelocity = Vector3.zero
 			end
-			teleTween = nil
+			if teleTween == currentTween then
+				teleTween = nil
+			end
 		end)
 	else
 		root.CFrame = CFrame.new(dest)
@@ -558,14 +602,11 @@ local function GetBestQuest()
 	return best
 end
 
-local function ResetQuest()
-	currentQuestKey, startedQuestKey = nil, nil
-end
-
 task.spawn(function()
 	local questEvent = Remotes:WaitForChild("QuestEvent", 10)
 	if questEvent then
-		questEvent.OnClientEvent:Connect(function(action, data)
+		TrackConnection(questEvent.OnClientEvent:Connect(function(action, data)
+			if not scriptAlive then return end
 			if action == "Start" and data then
 				Notify("quest", ("%s: defeat %s x%s"):format(tostring(data.Name), tostring(data.Mob), tostring(data.Need)))
 			elseif action == "Complete" then
@@ -576,11 +617,12 @@ task.spawn(function()
 			if action == "Complete" or action == "Abandon" then
 				startedQuestKey = nil
 			end
-		end)
+		end))
 	end
 end)
 
 local function StartQuest(quest)
+	if not CONFIG.AutoFarm or not scriptAlive then return end
 	local key = quest.Group .. ":" .. quest.Index
 	if key ~= currentQuestKey then
 		currentQuestKey = key
@@ -592,7 +634,9 @@ local function StartQuest(quest)
 	local remote = Remotes:FindFirstChild("QuestRequest")
 	if not remote then return end
 	task.spawn(function()
+		if not CONFIG.AutoFarm or not scriptAlive then return end
 		local ok, result = pcall(remote.InvokeServer, remote, "StartQuest", { Table = quest.Group, Number = quest.Index })
+		if not CONFIG.AutoFarm or not scriptAlive then return end
 		if ok and result == "Accepted" then
 			startedQuestKey = key
 		elseif ok and result == "LevelTooLow" then
@@ -698,7 +742,7 @@ local function EquipSpecificTool(tool)
 	local _, char, hum = GetRoot()
 	if not tool or not char or not hum then return nil end
 	if tool.Parent ~= char then
-		hum:EquipTool(tool)
+		pcall(function() hum:EquipTool(tool) end)
 	end
 	return tool
 end
@@ -711,13 +755,13 @@ local function EquipTool()
 	if CONFIG.WeaponMode == "AutoMelee" then
 		local melee = FindMeleeTool()
 		if melee then
-			if melee.Parent == backpack then hum:EquipTool(melee) end
+			if melee.Parent == backpack then pcall(function() hum:EquipTool(melee) end) end
 			return melee
 		end
 	elseif CONFIG.WeaponMode == "AutoSword" then
 		local sword = FindSwordTool()
 		if sword then
-			if sword.Parent == backpack then hum:EquipTool(sword) end
+			if sword.Parent == backpack then pcall(function() hum:EquipTool(sword) end) end
 			return sword
 		end
 	end
@@ -726,7 +770,7 @@ local function EquipTool()
 	for _, container in ipairs({ char, backpack }) do
 		for _, tool in ipairs(container:GetChildren()) do
 			if tool:IsA("Tool") and string.find(string.lower(tool.Name), wanted, 1, true) then
-				if container == backpack then hum:EquipTool(tool) end
+				if container == backpack then pcall(function() hum:EquipTool(tool) end) end
 				return tool
 			end
 		end
@@ -769,7 +813,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= MASTERY SKILLS & GUN AIM M1 =================
+-- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE) =================
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
 	if cached then return cached end
@@ -848,41 +892,52 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	root.CFrame = CFrame.lookAt(root.Position, aimPos)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local actionTime = tonumber(data.ActionTime) or 0
+	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.5)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
-		local holdTime = math.min(0.35, tonumber(data.MaxHoldTime) or 0.35)
+		local holdTime = math.min(0.22, tonumber(data.MaxHoldTime) or 0.22)
 		if mode == "Start" or mode == "Both" then
-			if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
+			pcall(function()
+				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
+			end)
 		end
 		local started = os.clock()
 		while os.clock() - started < holdTime do
-			if not targetModel.Parent then break end
+			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
+			local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
 			look, handPos, aimPos = GetAimVector(root, char, targetRoot)
 			root.CFrame = CFrame.lookAt(root.Position, aimPos)
 			if sendLook then
-				remote:FireServer(id, "update", look)
+				pcall(remote.FireServer, remote, id, "update", look)
 			end
-			task.wait(0.03)
+			task.wait(0.1)
 		end
 		look, handPos = GetAimVector(root, char, targetRoot)
-		if data.UseCancelHold then
-			remote:FireServer("CancelHold", sendLook and look or nil)
-		elseif mode == "Release" or mode == "Both" then
-			if sendLook then remote:FireServer(id, false, look, handPos) else remote:FireServer(id, false, nil, handPos) end
-		end
+		pcall(function()
+			if data.UseCancelHold then
+				remote:FireServer("CancelHold", sendLook and look or nil)
+			elseif mode == "Release" or mode == "Both" then
+				if sendLook then remote:FireServer(id, false, look, handPos) else remote:FireServer(id, false, nil, handPos) end
+			end
+		end)
 	else
-		if sendLook then remote:FireServer(id, look, handPos) else remote:FireServer(id, nil, handPos) end
+		pcall(function()
+			if sendLook then remote:FireServer(id, look, handPos) else remote:FireServer(id, nil, handPos) end
+		end)
 	end
 
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
-	skillNextUse[tool][upperKey] = os.clock() + actionTime + math.max(tonumber(data.Cooldown) or 1, 0.5)
-	task.wait(math.clamp(actionTime, 0.12, 1.0))
+	skillNextUse[tool][upperKey] = os.clock() + actionTime + math.max(tonumber(data.Cooldown) or 1.2, 1.0)
+	task.wait(actionTime)
 end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
+	if os.clock() - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
+	lastMasteryCheck = os.clock()
+
 	local config = GetToolSkillConfig(tool)
 	if not config then return end
 	local ready = GetReadyMasterySkills(tool, config, allowedMap)
@@ -891,11 +946,15 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	masterySkillsBusy = true
 	task.spawn(function()
 		pcall(function()
+			local char = LocalPlayer.Character
+			if char and tool.Parent ~= char then
+				EquipSpecificTool(tool)
+				task.wait(0.05)
+			end
 			for _, key in ipairs(ready) do
-				if not CONFIG.AutoMastery or not CONFIG.AutoFarm then break end
+				if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
 				local hum = targetModel:FindFirstChildOfClass("Humanoid")
 				if not targetModel.Parent or not hum or hum.Health <= 0 then break end
-				EquipSpecificTool(tool)
 				if tool.Parent == LocalPlayer.Character then
 					FireMasterySkill(tool, key, config.Skills[key], targetModel)
 				end
@@ -1046,6 +1105,10 @@ local function GetSpawnPosition(name)
 end
 
 local function Patrol(root, enemyName)
+	if not CONFIG.AutoFarm and not CONFIG.AutoBoss and not CONFIG.AutoKenFarm then
+		StopPatrol()
+		return
+	end
 	if patrolTween and patrolTween.PlaybackState == Enum.PlaybackState.Playing then return end
 	NotifyEvery("patrol", 20, "farm", "Searching for " .. enemyName .. "...", 3)
 	local center = GetSpawnPosition(enemyName) or root.Position
@@ -1075,7 +1138,9 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 			if CONFIG.MasteryType == "Fruit" then
 				local fruitTool = FindFruitTool()
 				if fruitTool then
-					EquipSpecificTool(fruitTool)
+					if fruitTool.Parent ~= LocalPlayer.Character then
+						EquipSpecificTool(fruitTool)
+					end
 					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
@@ -1085,7 +1150,9 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 			elseif CONFIG.MasteryType == "Gun" then
 				local gunTool = FindGunTool()
 				if gunTool then
-					EquipSpecificTool(gunTool)
+					if gunTool.Parent ~= LocalPlayer.Character then
+						EquipSpecificTool(gunTool)
+					end
 					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
 					if not masterySkillsBusy then
@@ -1104,9 +1171,11 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 end
 
 local function FarmLevel(root)
+	if not CONFIG.AutoFarm then return end
 	local quest = CONFIG.QuestMode == "Manual" and CONFIG.ManualQuest or GetBestQuest()
 	if not quest then return end
 	StartQuest(quest)
+	if not CONFIG.AutoFarm then return end
 	local tool = EquipTool()
 
 	local target = FindEnemy(quest.Enemy, root)
@@ -1211,7 +1280,7 @@ local function AutoStats()
 	for i, stat in ipairs(selected) do
 		local amount = share + (i <= extra and 1 or 0)
 		if amount > 0 then
-			remote:FireServer(stat.Key, amount)
+			pcall(remote.FireServer, remote, stat.Key, amount)
 			Notify("stats", ("+%d points into %s"):format(amount, stat.Label), 2.5)
 		end
 	end
@@ -1227,17 +1296,18 @@ local function EnsureBuso()
 	if not GetRoot() then return end
 	lastBuso = os.clock()
 	local remote = Remotes:FindFirstChild("EquipBuso")
-	if remote then remote:FireServer() end
+	if remote then pcall(remote.FireServer, remote) end
 end
 
 task.spawn(function()
 	local remote = Remotes:WaitForChild("DisableKen", 10)
 	if remote then
-		remote.OnClientEvent:Connect(function(seconds)
+		TrackConnection(remote.OnClientEvent:Connect(function(seconds)
+			if not scriptAlive then return end
 			seconds = tonumber(seconds) or 5
 			kenPausedUntil = os.clock() + seconds + 0.5
 			if seconds > 0 then Notify("ken", ("Ken depleted! Waiting %ds"):format(math.ceil(seconds)), 3) end
-		end)
+		end))
 	end
 end)
 
@@ -1252,7 +1322,7 @@ local function EnsureKen()
 	if not GetRoot() then return end
 	lastKen = os.clock()
 	local remote = Remotes:FindFirstChild("CommE")
-	if remote then remote:FireServer("Ken", true) end
+	if remote then pcall(remote.FireServer, remote, "Ken", true) end
 end
 
 local function HasHakiEnhancement(enemy)
@@ -1375,33 +1445,36 @@ local function AutoChest(root)
 end
 
 -- ================= EVENTS & ANTI-AFK =================
-LocalPlayer.Idled:Connect(function()
-	if not CONFIG.AntiAFK or not okVU or not VirtualUser then return end
+TrackConnection(LocalPlayer.Idled:Connect(function()
+	if not scriptAlive or not CONFIG.AntiAFK or not okVU or not VirtualUser then return end
 	pcall(function()
 		VirtualUser:CaptureController()
 		VirtualUser:ClickButton2(Vector2.new())
 	end)
-end)
+end))
 
-LocalPlayer.CharacterAdded:Connect(function()
+TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
+	if not scriptAlive then return end
 	killAuraOrigin = nil
 	masterySkillsBusy = false
+	startedQuestKey = nil
 	StopTeleport()
 	Notify("info", "Character respawned", 2)
-end)
+end))
 
 task.spawn(function()
 	local level = LocalPlayer:WaitForChild("Level", 30)
 	if not level then return end
 	local previous = level.Value
-	level.Changed:Connect(function(value)
+	TrackConnection(level.Changed:Connect(function(value)
+		if not scriptAlive then return end
 		if value > previous then Notify("level", "You reached level " .. value) end
 		previous = value
-	end)
+	end))
 end)
 
 -- ================= MAIN LOOP =================
-RunService.Heartbeat:Connect(function()
+TrackConnection(RunService.Heartbeat:Connect(function()
 	if not scriptAlive then return end
 	local now = os.clock()
 	if now - lastUpdate < CONFIG.UpdateDelay then return end
@@ -1425,8 +1498,12 @@ RunService.Heartbeat:Connect(function()
 		FarmBoss(root)
 		return
 	end
-	if CONFIG.AutoFarm then FarmLevel(root) end
-end)
+	if CONFIG.AutoFarm then
+		FarmLevel(root)
+	else
+		StopPatrol()
+	end
+end))
 
 -- ================= MODERN MINIMALIST INTERFACE =================
 local THEME = {
@@ -1449,28 +1526,43 @@ local THEME = {
 local old = PlayerGui:FindFirstChild("AutoFarmMenu")
 if old then old:Destroy() end
 
-local ScreenGui = Instance.new("ScreenGui")
+ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "AutoFarmMenu"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.DisplayOrder = 40
 ScreenGui.Parent = PlayerGui
 
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if not gameProcessed and input.KeyCode == Enum.KeyCode.End then
-		scriptAlive = false
-		CONFIG.AutoFarm = false
-		CONFIG.AutoMastery = false
-		CONFIG.AutoBoss = false
-		CONFIG.KillAura = false
-		CONFIG.AutoKenFarm = false
-		CONFIG.AutoChest = false
-		CONFIG.AutoCodes = false
-		StopPatrol()
-		StopTeleport()
-		ScreenGui:Destroy()
-		NotifyGui:Destroy()
+local function CleanupScript()
+	scriptAlive = false
+	CONFIG.AutoFarm = false
+	CONFIG.AutoMastery = false
+	CONFIG.AutoBoss = false
+	CONFIG.KillAura = false
+	CONFIG.AutoKenFarm = false
+	CONFIG.AutoChest = false
+	CONFIG.AutoCodes = false
+	masterySkillsBusy = false
+	StopPatrol()
+	StopTeleport()
+	for _, conn in ipairs(connections) do
+		pcall(function() conn:Disconnect() end)
 	end
-end)
+	table.clear(connections)
+	if ScreenGui and ScreenGui.Parent then
+		pcall(function() ScreenGui:Destroy() end)
+	end
+	if NotifyGui and NotifyGui.Parent then
+		pcall(function() NotifyGui:Destroy() end)
+	end
+end
+
+ENV._NACheatCleanup = CleanupScript
+
+TrackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.End then
+		CleanupScript()
+	end
+end))
 
 local function Tween(obj, duration, props)
 	local t = TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
@@ -1504,7 +1596,7 @@ end
 local function MakeDraggable(handle, target)
 	local dragInput, dragStart, startPos
 	local dragged = false
-	handle.InputBegan:Connect(function(input)
+	TrackConnection(handle.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragInput, dragStart, startPos = input, input.Position, target.Position
 			dragged = false
@@ -1512,14 +1604,14 @@ local function MakeDraggable(handle, target)
 				if input.UserInputState == Enum.UserInputState.End then dragInput = nil end
 			end)
 		end
-	end)
-	UserInputService.InputChanged:Connect(function(input)
-		if dragInput and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+	end))
+	TrackConnection(UserInputService.InputChanged:Connect(function(input)
+		if dragInput and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			if delta.Magnitude > 5 then dragged = true end
 			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
 		end
-	end)
+	end))
 	return function() return dragged end
 end
 
@@ -1988,14 +2080,12 @@ local StatLevel, StatBeli, StatQuest, StatEnemy = statusRows[1], statusRows[2], 
 
 Section("Auto Farm Level")
 ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
-	ResetQuest()
 	if not on then
-		StopPatrol()
-		if CONFIG.AutoMastery then
-			CONFIG.AutoMastery = false
-			RefreshAllUI()
-			Notify("warn", "Auto Farm Mastery disabled (Auto Farm Level turned off)", 3)
-		end
+		StopAutoFarmState(true)
+		RefreshAllUI()
+		Notify("warn", "Auto Farm Level & Mastery stopped", 3)
+	else
+		ResetQuest()
 	end
 end)
 
