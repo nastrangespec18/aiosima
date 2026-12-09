@@ -180,6 +180,7 @@ local customTeleSpots = {}
 local cachedAttackRemotes = {}
 local codesRunning = false
 local masterySkillsBusy = false
+local lastMasteryTrigger = 0
 local skillConfigCache = setmetatable({}, { __mode = "k" })
 local skillNextUse = setmetatable({}, { __mode = "k" })
 local Main, OpenButton = nil, nil
@@ -863,7 +864,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 			if sendLook then
 				remote:FireServer(id, "update", look)
 			end
-			task.wait(0.03)
+			task.wait(0.08)
 		end
 		look, handPos = GetAimVector(root, char, targetRoot)
 		if data.UseCancelHold then
@@ -878,25 +879,31 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
 	skillNextUse[tool][upperKey] = os.clock() + actionTime + math.max(tonumber(data.Cooldown) or 1, 0.5)
-	task.wait(math.clamp(actionTime, 0.12, 1.0))
+	task.wait(math.clamp(actionTime, 0.12, 0.8))
 end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
+	if os.clock() - lastMasteryTrigger < 0.25 then return end
+
 	local config = GetToolSkillConfig(tool)
 	if not config then return end
 	local ready = GetReadyMasterySkills(tool, config, allowedMap)
 	if #ready == 0 then return end
 
 	masterySkillsBusy = true
+	lastMasteryTrigger = os.clock()
 	task.spawn(function()
 		pcall(function()
 			for _, key in ipairs(ready) do
 				if not CONFIG.AutoMastery or not CONFIG.AutoFarm then break end
 				local hum = targetModel:FindFirstChildOfClass("Humanoid")
 				if not targetModel.Parent or not hum or hum.Health <= 0 then break end
-				EquipSpecificTool(tool)
-				if tool.Parent == LocalPlayer.Character then
+				local _, char = GetRoot()
+				if char and tool.Parent ~= char then
+					EquipSpecificTool(tool)
+				end
+				if char and tool.Parent == char then
 					FireMasterySkill(tool, key, config.Skills[key], targetModel)
 				end
 			end
@@ -1075,8 +1082,12 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 			if CONFIG.MasteryType == "Fruit" then
 				local fruitTool = FindFruitTool()
 				if fruitTool then
-					EquipSpecificTool(fruitTool)
-					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					if not masterySkillsBusy then
+						if fruitTool.Parent ~= LocalPlayer.Character then
+							EquipSpecificTool(fruitTool)
+						end
+						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
 				else
@@ -1085,12 +1096,14 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 			elseif CONFIG.MasteryType == "Gun" then
 				local gunTool = FindGunTool()
 				if gunTool then
-					EquipSpecificTool(gunTool)
-					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
-					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
 					if not masterySkillsBusy then
+						if gunTool.Parent ~= LocalPlayer.Character then
+							EquipSpecificTool(gunTool)
+						end
+						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
 						PerformGunAimM1(gunTool, target)
 					end
+					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
 					return
 				else
 					NotifyEvery("nogun_mast", 12, "warn", "Gun not found in inventory!", 3)
