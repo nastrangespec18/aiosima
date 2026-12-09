@@ -211,8 +211,6 @@ local connections = {}
 -- Aim hook state (chỉ hướng điểm aim/camera/remote vào NPC, không quay cả người character)
 local aimTargetPart = nil
 local aimHookInstalled = false
-local originalNamecall = nil
-local originalIndex = nil
 
 local function TrackConnection(conn)
 	if conn then
@@ -426,30 +424,37 @@ end
 
 -- ================= AIM REDIRECT (CHỈ HƯỚNG AIM VÀO NPC, KHÔNG XOAY CẢ NGƯỜI PLAYER) =================
 local function InstallAimRedirectHook()
-	if aimHookInstalled or type(hookmetamethod) ~= "function" then return end
-	local ok, err = pcall(function()
+	if aimHookInstalled then return end
+	if type(hookmetamethod) ~= "function" or type(getrawmetatable) ~= "function" or type(getnamecallmethod) ~= "function" then
+		return
+	end
+	local safeNewCClosure = (type(newcclosure) == "function") and newcclosure or function(fn) return fn end
+
+	local ok = pcall(function()
 		local mt = getrawmetatable(game)
-		if not mt then return end
-		local oldNamecall = mt.__namecall
-		local oldIndex = mt.__index
+		if type(mt) ~= "table" then return end
+		local oldNamecall = rawget(mt, "__namecall")
+		local oldIndex = rawget(mt, "__index")
 		if type(oldNamecall) ~= "function" or type(oldIndex) ~= "function" then return end
+
+		local unlocked = false
 		if type(setreadonly) == "function" then
-			setreadonly(mt, false)
+			unlocked = pcall(setreadonly, mt, false)
 		end
 
-		originalNamecall = oldNamecall
-		originalIndex = oldIndex
+		local cachedMouse = nil
+		pcall(function() cachedMouse = LocalPlayer:GetMouse() end)
 
-		mt.__index = newcclosure(function(self, idx)
+		local hookIdx = safeNewCClosure(function(self, idx)
 			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
-				local mouse = LocalPlayer:GetMouse()
-				if self == mouse then
+				if cachedMouse and self == cachedMouse then
 					if idx == "Hit" then
 						return aimTargetPart.CFrame
 					elseif idx == "Target" then
 						return aimTargetPart
 					elseif idx == "UnitRay" then
-						local origin = workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position or aimTargetPart.Position
+						local cam = workspace.CurrentCamera
+						local origin = cam and cam.CFrame.Position or aimTargetPart.Position
 						local dir = aimTargetPart.Position - origin
 						if dir.Magnitude > 0.001 then
 							return Ray.new(origin, dir.Unit)
@@ -460,22 +465,22 @@ local function InstallAimRedirectHook()
 			return oldIndex(self, idx)
 		end)
 
-		mt.__namecall = newcclosure(function(self, ...)
+		local hookNamecall = safeNewCClosure(function(self, ...)
 			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
 				local method = getnamecallmethod()
 				if method == "FireServer" or method == "InvokeServer" then
 					local args = { ... }
 					local changed = false
 					local aimPos = aimTargetPart.Position
-					local aimCF = aimTargetPart.CFrame
 					local char = LocalPlayer.Character
 					local root = char and char:FindFirstChild("HumanoidRootPart")
 					local origin = root and root.Position or aimPos
-					local lookDir = (aimPos - origin).Magnitude > 0.001 and (aimPos - origin).Unit or Vector3.new(0, 0, -1)
+					local delta = aimPos - origin
+					local lookDir = delta.Magnitude > 0.001 and delta.Unit or Vector3.new(0, 0, -1)
 
-					for i, arg in ipairs(args) do
+					for i = 1, #args do
+						local arg = args[i]
 						if typeof(arg) == "Vector3" then
-							-- Nếu vector có độ dài ~1 (hướng nhìn) thì đổi thành lookDir, còn lại là tọa độ điểm aim
 							if math.abs(arg.Magnitude - 1) < 0.08 then
 								args[i] = lookDir
 								changed = true
@@ -500,17 +505,24 @@ local function InstallAimRedirectHook()
 			return oldNamecall(self, ...)
 		end)
 
-		if type(setreadonly) == "function" then
-			setreadonly(mt, true)
+		local okSetIndex = pcall(function() mt.__index = hookIdx end)
+		local okSetCall = pcall(function() mt.__namecall = hookNamecall end)
+
+		if unlocked and type(setreadonly) == "function" then
+			pcall(setreadonly, mt, true)
 		end
-		aimHookInstalled = true
+
+		if okSetIndex or okSetCall then
+			aimHookInstalled = true
+		end
 	end)
+
 	if not ok then
 		aimHookInstalled = false
 	end
 end
 
-InstallAimRedirectHook()
+pcall(InstallAimRedirectHook)
 
 -- ================= REDEEM CODES =================
 local function RedeemCodes()
