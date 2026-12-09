@@ -928,7 +928,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
-	skillNextUse[tool][upperKey] = os.clock() + math.max(tonumber(data.Cooldown) or 2.5, 2.5)
+	skillNextUse[tool][upperKey] = os.clock() + math.max(tonumber(data.Cooldown) or 4.0, 4.0)
 	lastSkillFiredAt = os.clock()
 	task.wait(0.15)
 end
@@ -937,8 +937,8 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local now = os.clock()
-	if now - lastMasteryCheck < 4.5 then return end
-	if now - lastSkillFiredAt < 4.5 then return end
+	if now - lastMasteryCheck < 6.0 then return end
+	if now - lastSkillFiredAt < 6.0 then return end
 	lastMasteryCheck = now
 
 	local config = GetToolSkillConfig(tool)
@@ -1098,10 +1098,10 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if fruitTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(fruitTool)
 					end
-					if CONFIG.FruitHeavyRemote and not masterySkillsBusy then
-						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					-- Giữ nguyên CFrame hover ổn định của EngageTarget (không bẻ hướng qua lại liên tục)
+					if CONFIG.FruitHeavyRemote then
+						TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					end
-					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
 				else
 					NotifyEvery("nofruit_mast", 12, "warn", "Blox Fruit not found in inventory!", 3)
