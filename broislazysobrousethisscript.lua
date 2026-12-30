@@ -3,6 +3,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 
 local okVU, VirtualUser = pcall(function()
@@ -11,6 +12,7 @@ end)
 
 -- ================= SINGLETON / CLEANUP GUARD (MOBILE RE-EXECUTE SAFE) =================
 local ENV = (type(getgenv) == "function" and getgenv()) or shared
+ENV._NACheatStarted = true -- để lệnh queue_on_teleport không chạy script lần 2
 if type(ENV._NACheatCleanup) == "function" then
 	pcall(ENV._NACheatCleanup)
 end
@@ -65,6 +67,8 @@ local DEFAULT_CONFIG = {
 	Stats = { Melee = true, Defense = false, Sword = false, Gun = false, ["Blox Fruit"] = false },
 	-- Farm Other
 	AutoKenFarm = false,
+	HopKen = false,
+	HopBoss = false,
 	KenFallbackAny = false,
 	AutoChest = false,
 	ChestDelay = 0.45,
@@ -138,6 +142,34 @@ CONFIG.KillAura = false
 CONFIG.AutoKenFarm = false
 CONFIG.AutoChest = false
 CONFIG.AutoCodes = false
+CONFIG.HopKen = false
+CONFIG.HopBoss = false
+
+-- ================= HOP RESUME (khôi phục trạng thái sau khi đổi server) =================
+local HOP_SCRIPT_FILE = "NACheat_Hub.lua" -- lưu script này vào thư mục workspace của executor với đúng tên này
+local HOP_RESUME_FILE = "NACheat_Hop_Resume.json"
+local hopVisited = {}
+
+local function RestoreAfterHop()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return false end
+	local ok, data = pcall(function()
+		if not isfile(HOP_RESUME_FILE) then return nil end
+		return HttpService:JSONDecode(readfile(HOP_RESUME_FILE))
+	end)
+	if not ok or type(data) ~= "table" or type(data.config) ~= "table" then return false end
+	-- chỉ khôi phục nếu vừa hop xong (tối đa 3 phút) và đúng game
+	if data.placeId ~= game.PlaceId or os.time() - (tonumber(data.time) or 0) > 180 then return false end
+
+	for k, v in pairs(data.config) do
+		if k == "ManualQuest" or k == "SelectedBoss" or (DEFAULT_CONFIG[k] ~= nil and type(v) == type(DEFAULT_CONFIG[k])) then
+			CONFIG[k] = v
+		end
+	end
+	if type(data.visited) == "table" then hopVisited = data.visited end
+	return true
+end
+
+local resumedFromHop = RestoreAfterHop()
 
 local MELEE_NAMES = {
 	"Godhuman", "Sanguine Art", "Dragon Talon", "Electric Claw", "Sharkman Karate",
@@ -1177,6 +1209,184 @@ local function FarmBoss(root)
 	EngageTarget(root, target, EquipTool(), true)
 end
 
+-- ================= SERVER HOP =================
+local Hop = {
+	busy = false,
+	status = "Idle",
+	startedAt = os.clock(),
+	checkedBosses = {},
+	scanning = nil,
+}
+
+function Hop.Wanted()
+	return scriptAlive and ((CONFIG.AutoKenFarm and CONFIG.HopKen) or (CONFIG.AutoAllBoss and CONFIG.HopBoss))
+end
+
+function Hop.Clear()
+	if type(delfile) == "function" and type(isfile) == "function" then
+		pcall(function()
+			if isfile(HOP_RESUME_FILE) then delfile(HOP_RESUME_FILE) end
+		end)
+	elseif type(writefile) == "function" then
+		pcall(writefile, HOP_RESUME_FILE, "{}")
+	end
+end
+
+function Hop.SaveResume()
+	if type(writefile) ~= "function" then return end
+	pcall(function()
+		writefile(HOP_RESUME_FILE, HttpService:JSONEncode({
+			time = os.time(),
+			placeId = game.PlaceId,
+			visited = hopVisited,
+			config = CONFIG,
+		}))
+	end)
+end
+
+function Hop.QueueFunction()
+	return (type(queue_on_teleport) == "function" and queue_on_teleport)
+		or (type(syn) == "table" and syn.queue_on_teleport)
+		or (type(fluxus) == "table" and fluxus.queue_on_teleport)
+		or nil
+end
+
+function Hop.CheckSetup()
+	local hasFile = type(isfile) == "function" and isfile(HOP_SCRIPT_FILE)
+	if not (Hop.QueueFunction() and hasFile) then
+		Notify("info", "To auto-run after hop: save script as workspace/" .. HOP_SCRIPT_FILE .. " or use autoexec", 8)
+	end
+end
+
+function Hop.Queue()
+	local queue = Hop.QueueFunction()
+	if not queue or ENV._NACheatQueued then return end
+	local code = ([[
+		repeat task.wait() until game:IsLoaded()
+		task.wait(5)
+		local env = (type(getgenv) == "function" and getgenv()) or shared
+		if not env._NACheatStarted and type(isfile) == "function" and isfile("%s") then
+			loadstring(readfile("%s"))()
+		end
+	]]):format(HOP_SCRIPT_FILE, HOP_SCRIPT_FILE)
+	ENV._NACheatQueued = pcall(queue, code)
+end
+
+function Hop.FindServer()
+	local cursor = ""
+	for _ = 1, 3 do
+		local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
+			.. "/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"
+		if cursor ~= "" then url = url .. "&cursor=" .. cursor end
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(game:HttpGet(url))
+		end)
+		if not ok or type(data) ~= "table" or type(data.data) ~= "table" then return nil end
+
+		local candidates = {}
+		for _, server in ipairs(data.data) do
+			if server.id ~= game.JobId and not table.find(hopVisited, server.id)
+				and (server.playing or 0) < (server.maxPlayers or 0) then
+				table.insert(candidates, server.id)
+			end
+		end
+		if #candidates > 0 then return candidates[math.random(#candidates)] end
+		if type(data.nextPageCursor) ~= "string" then break end
+		cursor = data.nextPageCursor
+	end
+	table.clear(hopVisited) -- đã đi hết, cho phép quay lại server cũ
+	return nil
+end
+
+function Hop.Request(reason)
+	if Hop.busy or not Hop.Wanted() then return end
+	Hop.busy = true
+	Notify("tele", reason .. " - hopping server...", 4)
+
+	task.spawn(function()
+		if not table.find(hopVisited, game.JobId) then table.insert(hopVisited, game.JobId) end
+		while #hopVisited > 30 do table.remove(hopVisited, 1) end
+		Hop.Queue()
+
+		local failures = 0
+		-- thử đến khi rời được server, hoặc người dùng tắt hop
+		while Hop.Wanted() do
+			Hop.status = "Finding server..."
+			local serverId = Hop.FindServer()
+			if not Hop.Wanted() then break end
+			Hop.SaveResume()
+
+			local ok
+			if serverId then
+				Hop.status = "Joining..."
+				table.insert(hopVisited, serverId)
+				ok = pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, serverId, LocalPlayer)
+				end)
+			elseif failures >= 2 then
+				Hop.status = "Joining random server..."
+				ok = pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+			end
+			failures += 1
+			task.wait(ok and 10 or 5) -- nghỉ để tránh bị giới hạn request
+		end
+
+		Hop.busy = false
+		Hop.status = "Idle"
+		if scriptAlive then Hop.Clear() end -- người dùng tắt hop
+	end)
+end
+
+function Hop.ResetBosses()
+	table.clear(Hop.checkedBosses)
+	Hop.scanning = nil
+end
+
+-- Hop khi mọi điểm spawn boss đã được ghé mà không còn boss nào
+function Hop.CheckBosses(bosses)
+	if not CONFIG.HopBoss or os.clock() - Hop.startedAt < 10 then return end
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not enemies then return end
+
+	for _, enemy in ipairs(enemies:GetChildren()) do
+		local hum = enemy:FindFirstChildOfClass("Humanoid")
+		if hum and hum.Health > 0 then
+			for _, boss in ipairs(bosses) do
+				if string.find(enemy.Name, boss.Enemy, 1, true) then return end
+			end
+		end
+	end
+
+	local visitable = 0
+	for _, boss in ipairs(bosses) do
+		if GetSpawnPosition(boss.Enemy) then
+			visitable += 1
+			if not Hop.checkedBosses[boss.Enemy] then return end
+		end
+	end
+	if visitable > 0 then Hop.Request("No bosses left") end
+end
+
+-- Hop khi hết điểm né
+task.spawn(function()
+	local seenDodges, zeroCount = false, 0
+	while scriptAlive do
+		local maxDodges = GetValue("InstinctMaxDodges", 0)
+		local dodges = GetValue("InstinctDodges", 0)
+		if maxDodges > 0 and dodges > 0 then
+			seenDodges, zeroCount = true, 0
+		elseif CONFIG.AutoKenFarm and CONFIG.HopKen and maxDodges > 0
+			-- mới vào server: chờ 15s cho dữ liệu load xong trước khi tin số 0
+			and (seenDodges or os.clock() - Hop.startedAt > 15) then
+			zeroCount += 1
+			if zeroCount >= 2 then Hop.Request("No dodges left") end
+		else
+			zeroCount = 0
+		end
+		task.wait(0.5)
+	end
+end)
+
 local allBossTarget, scanIndex, lastScan = nil, 0, 0
 
 local function FarmAllBosses(root)
@@ -1188,6 +1398,8 @@ local function FarmAllBosses(root)
 		for _, boss in ipairs(bosses) do
 			allBossTarget = FindEnemy(boss.Enemy, root)
 			if allBossTarget then
+				Hop.checkedBosses[boss.Enemy] = true -- đã tìm thấy, giết xong là tính
+				Hop.scanning = nil
 				Notify("boss", "Attacking: " .. boss.Enemy, 3)
 				break
 			end
@@ -1206,12 +1418,19 @@ local function FarmAllBosses(root)
 		root.AssemblyLinearVelocity = Vector3.zero
 		return
 	end
+	-- đã đứng đủ 3s ở điểm spawn trước mà không thấy boss
+	if Hop.scanning then
+		Hop.checkedBosses[Hop.scanning] = true
+		Hop.scanning = nil
+	end
+	Hop.CheckBosses(bosses)
 	lastScan = os.clock()
 	for _ = 1, #bosses do
 		scanIndex = scanIndex % #bosses + 1
 		local name = bosses[scanIndex].Enemy
 		local spawnPos = GetSpawnPosition(name)
 		if spawnPos then
+			Hop.scanning = name
 			currentEnemyName = name
 			StopPatrol()
 			root.CFrame = CFrame.new(spawnPos + Vector3.new(0, 25, 0))
@@ -1539,6 +1758,8 @@ local function CleanupScript()
 	CONFIG.AutoAllBoss = false
 	CONFIG.KillAura = false
 	CONFIG.AutoKenFarm = false
+	CONFIG.HopKen = false
+	CONFIG.HopBoss = false
 	CONFIG.AutoChest = false
 	CONFIG.AutoCodes = false
 	StopPatrol()
@@ -1559,6 +1780,7 @@ ENV._NACheatCleanup = CleanupScript
 
 TrackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if not gameProcessed and input.KeyCode == Enum.KeyCode.End then
+		Hop.Clear()
 		CleanupScript()
 	end
 end))
@@ -2279,8 +2501,27 @@ end)
 ConfigToggle("Auto Accept Boss Quest", "TakeBossQuest")
 ConfigToggle("Auto Kill All Bosses", "AutoAllBoss", function(on)
 	allBossTarget, lastScan = nil, 0
-	if not on then StopPatrol() end
+	Hop.ResetBosses()
+	if not on then
+		StopPatrol()
+		CONFIG.HopBoss = false -- hop phụ thuộc kill all boss
+		if not Hop.Wanted() then Hop.Clear() end
+		RefreshAllUI()
+	end
 end)
+Toggle("Hop Server When No Boss Left", function() return CONFIG.HopBoss end, function(value)
+	if value and not CONFIG.AutoAllBoss then
+		Notify("info", "Turn on Auto Kill All Bosses first", 3)
+		return
+	end
+	CONFIG.HopBoss = value
+	if value then
+		Hop.ResetBosses()
+		Hop.CheckSetup()
+	elseif not Hop.Wanted() then
+		Hop.Clear()
+	end
+end, true)
 
 local BossScroll = MakeListBox(120)
 local function RefreshBossList()
@@ -2367,8 +2608,27 @@ local BusoActiveLbl, BusoExpLbl, BusoStageLbl = busoRows[1], busoRows[2], busoRo
 
 Section("Observation Haki (Ken)")
 ConfigToggle("Auto Farm Observation (Haki NPC)", "AutoKenFarm", function(on)
-	if not on then StopPatrol() end
+	if not on then
+		StopPatrol()
+		CONFIG.HopKen = false -- hop phụ thuộc auto farm observation
+		if not Hop.Wanted() then Hop.Clear() end
+		RefreshAllUI()
+	end
 end)
+Toggle("Hop Server When No Dodges", function() return CONFIG.HopKen end, function(value)
+	if value and not CONFIG.AutoKenFarm then
+		Notify("info", "Turn on Auto Farm Observation first", 3)
+		return
+	end
+	CONFIG.HopKen = value
+	if value then
+		Hop.CheckSetup()
+	elseif not Hop.Wanted() then
+		Hop.Clear()
+	end
+end, true)
+local hopRows = MakeInfoCard({ "Server Hop" })
+Hop.label = hopRows[1]
 ConfigToggle("Fallback to Nearest NPC", "KenFallbackAny")
 local kenRows = MakeInfoCard({ "Ken Unlocked", "Ken Active", "Ken Exp", "Dodges" })
 local KenUnlockedLbl, KenActiveLbl, KenExpLbl, KenDodgesLbl = kenRows[1], kenRows[2], kenRows[3], kenRows[4]
@@ -2508,6 +2768,7 @@ ActionButton("Save Settings", THEME.Accent, function()
 end)
 ActionButton("Reset Default Settings", nil, function()
 	CONFIG = CloneTable(DEFAULT_CONFIG)
+	Hop.Clear()
 	RefreshAllUI()
 	SaveConfig()
 	Notify("info", "Settings reset to default", 3)
@@ -2559,10 +2820,13 @@ task.spawn(function()
 		KenExpLbl.Text = ("%s / 5,000"):format(Fmt(GetValue("InstinctExp", 0)))
 		KenDodgesLbl.Text = ("%s / %s"):format(tostring(GetValue("InstinctDodges", 0)), tostring(GetValue("InstinctMaxDodges", 0)))
 
+		Hop.label.Text = Hop.status
+
 		local anyActive = CONFIG.AutoFarm or CONFIG.AutoBoss or CONFIG.AutoAllBoss or CONFIG.KillAura or CONFIG.AutoKenFarm or CONFIG.AutoChest or CONFIG.AutoCodes
 		StatusDot.BackgroundColor3 = anyActive and THEME.Success or THEME.Muted
 		task.wait(1)
 	end
 end)
 
+if resumedFromHop then Notify("tele", "Resumed after server hop", 4) end
 Notify("info", loadedFromDisk and "Loaded saved settings!" or "NA CHEAT Hub loaded!", 4)
