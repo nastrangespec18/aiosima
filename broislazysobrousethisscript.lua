@@ -81,6 +81,7 @@ local DEFAULT_CONFIG = {
 	AutoKen = false,
 	AutoCodes = false,
 	AntiAFK = true,
+	Team = "Pirates", -- "Pirates" | "Marines" (join team luôn bật)
 	Notifications = true,
 }
 
@@ -132,6 +133,7 @@ local function SaveConfig()
 end
 
 local loadedFromDisk = LoadConfig()
+if CONFIG.Team ~= "Marines" then CONFIG.Team = "Pirates" end
 
 -- Luôn reset các trạng thái Auto Farm khi mới execute để tránh kẹt trạng thái cũ trên mobile
 CONFIG.AutoFarm = false
@@ -1687,6 +1689,151 @@ task.spawn(function()
 	end))
 end)
 
+-- ================= JOIN TEAM (LUÔN BẬT) =================
+local JoinTeam = { attempts = 0, maxAttempts = 10 }
+
+function JoinTeam.Keyword()
+	return CONFIG.Team == "Marines" and "marine" or "pirate"
+end
+
+function JoinTeam.CurrentName()
+	local team = LocalPlayer.Team
+	return team and team.Name or "None"
+end
+
+function JoinTeam.IsJoined()
+	return string.find(string.lower(JoinTeam.CurrentName()), JoinTeam.Keyword(), 1, true) ~= nil
+end
+
+function JoinTeam.TryRemote()
+	local teamName = CONFIG.Team
+	local commF = Remotes:FindFirstChild("CommF_")
+	if commF and commF:IsA("RemoteFunction") then
+		task.spawn(function() pcall(commF.InvokeServer, commF, "SetTeam", teamName) end)
+	end
+	for _, remote in ipairs(Remotes:GetDescendants()) do
+		local name = string.lower(remote.Name)
+		local isTeamRemote = name == "team" or (string.find(name, "team", 1, true)
+			and (string.find(name, "set", 1, true) or string.find(name, "join", 1, true)
+				or string.find(name, "choose", 1, true) or string.find(name, "select", 1, true)))
+		if isTeamRemote then
+			if remote:IsA("RemoteEvent") then
+				pcall(remote.FireServer, remote, teamName)
+			elseif remote:IsA("RemoteFunction") then
+				task.spawn(function() pcall(remote.InvokeServer, remote, teamName) end)
+			end
+		end
+	end
+end
+
+local function IsOnScreen(obj)
+	local node = obj
+	while node and node ~= PlayerGui do
+		if node:IsA("GuiObject") and not node.Visible then return false end
+		if node:IsA("ScreenGui") and not node.Enabled then return false end
+		node = node.Parent
+	end
+	return true
+end
+
+-- nút chọn phe: tên/chữ là Pirate(s)/Marine(s), hoặc nằm trong khung chọn team
+function JoinTeam.FindButton()
+	local word = JoinTeam.Keyword()
+	for _, obj in ipairs(PlayerGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and not obj:IsDescendantOf(ScreenGui) and IsOnScreen(obj) then
+			local name = string.lower(obj.Name)
+			local text = obj:IsA("TextButton") and string.lower(obj.Text) or ""
+			if name == word or name == word .. "s" or text == word or text == word .. "s" then
+				return obj
+			end
+			local path = string.lower(obj:GetFullName())
+			if (string.find(path, "team", 1, true) or string.find(path, "choose", 1, true))
+				and string.find(path, word, 1, true) then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+function JoinTeam.Click(button)
+	if type(firesignal) == "function" then
+		pcall(firesignal, button.Activated)
+		pcall(firesignal, button.MouseButton1Click)
+	elseif type(getconnections) == "function" then
+		for _, signal in ipairs({ button.Activated, button.MouseButton1Click }) do
+			for _, connection in ipairs(getconnections(signal)) do
+				pcall(function() connection:Fire() end)
+			end
+		end
+	elseif okVIM and VIM then
+		local center = button.AbsolutePosition + button.AbsoluteSize / 2
+		local inset = game:GetService("GuiService"):GetGuiInset()
+		pcall(function()
+			VIM:SendMouseButtonEvent(center.X, center.Y + inset.Y, 0, true, game, 0)
+			task.wait(0.1)
+			VIM:SendMouseButtonEvent(center.X, center.Y + inset.Y, 0, false, game, 0)
+		end)
+	end
+end
+
+function JoinTeam.Dump()
+	local lines = { "Current team: " .. JoinTeam.CurrentName() }
+	for _, team in ipairs(game:GetService("Teams"):GetTeams()) do
+		table.insert(lines, "TEAM " .. team.Name)
+	end
+	for _, remote in ipairs(Remotes:GetDescendants()) do
+		table.insert(lines, ("REMOTE %s | %s"):format(remote:GetFullName(), remote.ClassName))
+	end
+	for _, obj in ipairs(PlayerGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and not obj:IsDescendantOf(ScreenGui) and IsOnScreen(obj) then
+			local text = obj:IsA("TextButton") and obj.Text or ""
+			table.insert(lines, ("BUTTON %s | text=%s"):format(obj:GetFullName(), text))
+		end
+		if #lines >= 600 then break end
+	end
+	local dump = table.concat(lines, "\n")
+	local saved = type(writefile) == "function" and pcall(writefile, "NA_team_dump.txt", dump)
+	local copied = type(setclipboard) == "function" and pcall(setclipboard, dump)
+	print(dump)
+	Notify("info", saved and "Saved NA_team_dump.txt" or copied and "Team info copied" or "Team info printed to console", 4)
+end
+
+-- chỉ lưu riêng lựa chọn phe, không đụng các cài đặt khác đã lưu
+function JoinTeam.SaveChoice()
+	if type(writefile) ~= "function" or type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+	pcall(function()
+		local data = {}
+		if isfile(CONFIG_FILE) then data = HttpService:JSONDecode(readfile(CONFIG_FILE)) end
+		data.Team = CONFIG.Team
+		writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+	end)
+end
+
+task.spawn(function()
+	task.wait(1)
+	while scriptAlive do
+		if JoinTeam.IsJoined() then
+			JoinTeam.attempts = 0
+		elseif JoinTeam.attempts < JoinTeam.maxAttempts then
+			JoinTeam.attempts += 1
+			local ok, err = pcall(function()
+				JoinTeam.TryRemote()
+				task.wait(1)
+				if scriptAlive and not JoinTeam.IsJoined() then
+					local button = JoinTeam.FindButton()
+					if button then JoinTeam.Click(button) end
+				end
+			end)
+			if not ok then warn("[JoinTeam] " .. tostring(err)) end
+			if JoinTeam.attempts == JoinTeam.maxAttempts and not JoinTeam.IsJoined() then
+				Notify("info", "Could not join " .. CONFIG.Team .. " - use Dump Team Info in Setting", 8)
+			end
+		end
+		task.wait(2)
+	end
+end)
+
 -- ================= MAIN LOOP =================
 TrackConnection(RunService.Heartbeat:Connect(function()
 	if not scriptAlive then return end
@@ -2746,6 +2893,23 @@ ActionButton("Refresh Island List", nil, RefreshIslandList)
 
 -- ================= TAB 5: SETTING =================
 Page("Setting")
+Section("Join Team (Always On)")
+local TEAM_LABELS = { Pirates = "Team: PIRATE", Marines = "Team: MARINE" }
+local TeamButton = ActionButton(TEAM_LABELS[CONFIG.Team], THEME.Accent)
+TeamButton.MouseButton1Click:Connect(function()
+	CONFIG.Team = CONFIG.Team == "Pirates" and "Marines" or "Pirates"
+	TeamButton.Text = TEAM_LABELS[CONFIG.Team]
+	JoinTeam.attempts = 0
+	JoinTeam.SaveChoice()
+	Notify("info", TEAM_LABELS[CONFIG.Team], 2)
+end)
+table.insert(uiRefreshers, function()
+	TeamButton.Text = TEAM_LABELS[CONFIG.Team] or TEAM_LABELS.Pirates
+end)
+local teamRows = MakeInfoCard({ "Current Team" })
+JoinTeam.label = teamRows[1]
+ActionButton("Dump Team Info (debug)", nil, JoinTeam.Dump)
+
 Section("Haki Automation")
 ConfigToggle("Auto Use Enchantment", "AutoBuso")
 ConfigToggle("Auto Use Observation", "AutoKen")
@@ -2821,6 +2985,7 @@ task.spawn(function()
 		KenDodgesLbl.Text = ("%s / %s"):format(tostring(GetValue("InstinctDodges", 0)), tostring(GetValue("InstinctMaxDodges", 0)))
 
 		Hop.label.Text = Hop.status
+		JoinTeam.label.Text = JoinTeam.CurrentName()
 
 		local anyActive = CONFIG.AutoFarm or CONFIG.AutoBoss or CONFIG.AutoAllBoss or CONFIG.KillAura or CONFIG.AutoKenFarm or CONFIG.AutoChest or CONFIG.AutoCodes
 		StatusDot.BackgroundColor3 = anyActive and THEME.Success or THEME.Muted
